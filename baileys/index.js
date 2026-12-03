@@ -9,6 +9,8 @@ import cors from 'cors'
 import { createServer } from 'http'
 import { Server } from 'socket.io'
 import { createClient } from 'redis'
+import fs from 'fs'
+import path from 'path'
 
 const app = express()
 app.use(cors())
@@ -32,6 +34,17 @@ async function limparQRnoRedis() {
 
 const TYPEBOT_URL = process.env.TYPEBOT_URL
 let sockGlobal
+let currentSock = null   // socket ativo; sockets antigos sao ignorados (evita reconexao duplicada)
+const AUTH_DIR = 'auth_info_final'
+
+// Apaga o conteudo da sessao (a pasta e um volume, entao nao removemos a pasta em si)
+function limparSessao() {
+    try {
+        for (const f of fs.readdirSync(AUTH_DIR)) {
+            fs.rmSync(path.join(AUTH_DIR, f), { recursive: true, force: true })
+        }
+    } catch (e) { console.error('Erro ao limpar sessao:', e.message) }
+}
 let lastQR = null   // ← guarda o último QR gerado
 const lidMap = {}   // mapa LID → JID real (ex: "123...@lid" → "5511...@s.whatsapp.net")
 
@@ -68,7 +81,7 @@ async function connectToWhatsApp() {
     const { version, isLatest } = await fetchLatestBaileysVersion()
     console.log(`Versão do WhatsApp Web: v${version.join('.')}`)
 
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info_final')
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
     
     const sock = makeWASocket({
         version,
@@ -79,8 +92,10 @@ async function connectToWhatsApp() {
         generateHighQualityLinkPreview: true,
         syncFullHistory: false
     })
+    currentSock = sock
 
     sock.ev.on('connection.update', async (update) => {
+        if (sock !== currentSock) return   // socket antigo (apos logout/troca de numero)
         const { connection, lastDisconnect, qr } = update
         
         if (qr) {
@@ -96,7 +111,15 @@ async function connectToWhatsApp() {
 
         if (connection === 'close') {
             lastQR = null
+            sockGlobal = null
             limparQRnoRedis()
+            const codigo = (lastDisconnect?.error instanceof Boom) ? lastDisconnect.error.output?.statusCode : undefined
+            if (codigo === DisconnectReason.loggedOut) {
+                console.log('Sessao encerrada pelo celular. Limpando sessao e gerando novo QR...')
+                limparSessao()
+                setTimeout(connectToWhatsApp, 1000)
+                return
+            }
             const shouldReconnect = (lastDisconnect?.error instanceof Boom)
                 ? lastDisconnect.error.output?.statusCode !== DisconnectReason.loggedOut
                 : true
@@ -296,6 +319,26 @@ app.get('/qrcode-json', async (req, res) => {
         res.json({ qr: qrImageUrl })
     } catch(e) {
         res.json({ qr: null })
+    }
+})
+
+// Desconecta o numero atual, apaga a sessao e gera um QR novo
+app.post('/logout', async (req, res) => {
+    try {
+        const antigo = currentSock
+        currentSock = null          // handlers do socket antigo passam a ser ignorados
+        sockGlobal = null
+        lastQR = null
+        await limparQRnoRedis()
+        if (antigo) {
+            try { await antigo.logout() } catch (e) {}
+            try { antigo.end(undefined) } catch (e) {}
+        }
+        limparSessao()
+        setTimeout(connectToWhatsApp, 1000)
+        res.json({ ok: true })
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message })
     }
 })
 
