@@ -1358,7 +1358,16 @@ def get_ai_config(user=Depends(get_current_user), conn=Depends(get_db)):
 
 @app.post("/ai-config")
 def salvar_ai_config(body: AIConfigBody, user=Depends(get_current_user), conn=Depends(get_db)):
+    # Merge parcial: campos não enviados mantêm o valor já salvo (antes eram resetados ao padrão)
     b = body.dict()
+    atual = db_one(conn, "SELECT * FROM ai_config WHERE usuario_id = %s", (user["id"],))
+    if atual:
+        atual = dict(atual)
+        for k in body.dict(exclude_unset=True).keys():
+            atual[k] = b[k]
+        for k in list(b.keys()):
+            if k not in body.dict(exclude_unset=True) and atual.get(k) is not None:
+                b[k] = atual[k]
     # Garante que campos opcionais vazios virem None (NULL no banco) em vez de string vazia
     campos_texto = [
         "persona_nome", "prompt_sistema", "modelo",
