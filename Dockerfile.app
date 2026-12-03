@@ -11,6 +11,6 @@ COPY api/app.py .
 COPY frontend/ /usr/share/nginx/html/
 COPY frontend/nginx.app.conf /etc/nginx/conf.d/default.conf
 COPY start.sh /start.sh
-RUN chmod +x /start.sh && mkdir -p /data
+RUN sed -i 's/\r$//' /start.sh && chmod +x /start.sh && mkdir -p /data
 EXPOSE 80 8000
 CMD ["/start.sh"]
