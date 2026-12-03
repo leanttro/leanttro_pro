@@ -1,0 +1,35 @@
+# SERVICO "Compose" no Dokploy: somente o Baileys (WhatsApp). O QR Code aparece nos Logs.
+# API + frontend = Application (Dockerfile.app). Redis = Database (Dokploy).
+services:
+  baileys:
+    build:
+      context: .
+      dockerfile: Dockerfile.baileys
+    restart: unless-stopped
+    environment:
+      # URL interna do Redis criado em "Database" (copie de Internal Connection URL)
+      REDIS_URL: ${REDIS_URL:?Defina REDIS_URL (Internal Connection URL do Redis do Dokploy)}
+      # Nome interno da Application do Prospector + porta da API (ex.: http://prospector-abc123:8000/webhook/mensagem)
+      API_WEBHOOK_URL: ${API_WEBHOOK_URL:?Defina API_WEBHOOK_URL (http://APP_NAME:8000/webhook/mensagem)}
+      USUARIO_ID: ${USUARIO_ID:-1}
+    expose:
+      - "3000"
+    volumes:
+      - baileys_session:/app/auth_info_final
+    networks:
+      dokploy-network:
+        aliases:
+          - prospector-baileys
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 8s
+      retries: 5
+
+networks:
+  dokploy-network:
+    external: true
+    name: ${DOKPLOY_NETWORK:-dokploy-network}
+
+volumes:
+  baileys_session:
