@@ -1524,6 +1524,15 @@ def wpp_status(user=Depends(get_current_user)):
     except:
         return {"connected": False, "number": ""}
 
+@app.post("/whatsapp/logout")
+async def wpp_logout(user=Depends(get_current_user)):
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.post(f"{BAILEYS_URL}/logout")
+            return r.json()
+    except Exception as e:
+        raise HTTPException(502, f"Baileys indisponível: {e}")
+
 @app.get("/whatsapp/qrcode")
 async def wpp_qrcode(user=Depends(get_current_user)):
     try:
