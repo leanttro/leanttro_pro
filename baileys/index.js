@@ -12,6 +12,16 @@ import { createClient } from 'redis'
 import fs from 'fs'
 import path from 'path'
 
+// ── Silencia logs do libsignal que imprimem material de sessão (chaves) ──
+const _ruido = /^(Closing session|Opening session|Removing old closed session|Closing open session|Migrating session|Session already (closed|open))/i
+for (const nivel of ['log', 'info', 'warn']) {
+    const original = console[nivel].bind(console)
+    console[nivel] = (...args) => {
+        if (typeof args[0] === 'string' && _ruido.test(args[0])) return
+        original(...args)
+    }
+}
+
 const app = express()
 app.use(cors())
 app.use(express.json({ limit: '50mb' }))
@@ -149,6 +159,14 @@ async function connectToWhatsApp() {
         }
     })
 
+    // Evento oficial: o contato compartilhou o número (LID → telefone)
+    sock.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+        if (lid && jid) {
+            lidMap[lid] = jid
+            console.log(`🔗 LID mapeado (phoneNumberShare): ${lid} → ${jid}`)
+        }
+    })
+
     sock.ev.on('contacts.update', (updates) => {
         for (const c of updates) {
             if (c.lid && c.id) {
@@ -215,37 +233,32 @@ async function connectToWhatsApp() {
             // ── Envia para a IA do Prospector ──────────────────────────────────
             const usuarioId = parseInt(process.env.USUARIO_ID || '1')
             try {
-                // Resolve @lid para número real (@s.whatsapp.net)
-                // Tenta primeiro o mapa local (contacts.upsert), depois onWhatsApp()
-                let jidResolvido = remoteJid
-                if (remoteJid.endsWith('@lid')) {
-                    if (lidMap[remoteJid]) {
-                        jidResolvido = lidMap[remoteJid]
-                        console.log(`🔄 LID resolvido (mapa): ${remoteJid} → ${jidResolvido}`)
+                // Resolve @lid para número real (@s.whatsapp.net).
+                // Fontes, em ordem: campos da própria mensagem (senderPn/participantPn) → mapa local.
+                // OBS: sock.onWhatsApp() NÃO resolve LID (só aceita número), por isso não é usado.
+                const ehLid = remoteJid.endsWith('@lid')
+                let phoneJid = null
+                if (ehLid) {
+                    const candidato = msg.key.senderPn || msg.key.participantPn || msg.key.remoteJidAlt || lidMap[remoteJid]
+                    if (candidato && candidato.endsWith('@s.whatsapp.net')) {
+                        phoneJid = candidato
+                        lidMap[remoteJid] = candidato
+                        console.log(`🔄 LID resolvido: ${remoteJid} → ${phoneJid}`)
                     } else {
-                        try {
-                            const resultado = await sock.onWhatsApp(remoteJid)
-                            if (resultado && resultado[0]?.jid) {
-                                jidResolvido = resultado[0].jid
-                                lidMap[remoteJid] = jidResolvido  // cacheia pra próxima
-                                console.log(`🔄 LID resolvido (onWhatsApp): ${remoteJid} → ${jidResolvido}`)
-                            } else {
-                                console.log(`⚠️ LID não resolvido ${remoteJid} — usando LID mesmo`)
-                            }
-                        } catch (e) {
-                            console.log(`⚠️ Erro ao resolver LID ${remoteJid}: ${e.message} — usando LID mesmo`)
-                        }
+                        console.log(`⚠️ LID não resolvido ${remoteJid} (pushName=${pushName}) — API tentará lid_map`)
                     }
                 }
 
                 await axios.post(process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem', {
                     usuario_id: usuarioId,
-                    remoteJid: jidResolvido,
+                    remoteJid,                 // JID original (pode ser @lid)
+                    lid: ehLid ? remoteJid : null,
+                    phoneJid,                  // telefone real, se resolvido
                     pushName,
                     text,
                     fromMe
                 })
-                console.log(`📨 Webhook enviado para IA (usuario_id=${usuarioId}) | ${jidResolvido}`)
+                console.log(`📨 Webhook enviado para IA (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
             } catch (e) {
                 console.error('Erro ao chamar webhook IA:', e.message)
             }
