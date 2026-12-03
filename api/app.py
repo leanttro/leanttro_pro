@@ -104,6 +104,11 @@ CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(usuario_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_followups_pending ON followups(enviado, agendado_para);
 CREATE INDEX IF NOT EXISTS idx_leads_city_niche ON leads(cidade, nicho);
+CREATE TABLE IF NOT EXISTS lid_map (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, usuario_id INTEGER NOT NULL, lid TEXT NOT NULL,
+ telefone TEXT NOT NULL, criado_em TEXT DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE(usuario_id, lid)
+);
 CREATE TABLE IF NOT EXISTS service_catalog (
  id INTEGER PRIMARY KEY AUTOINCREMENT, nome TEXT NOT NULL UNIQUE, descricao TEXT NOT NULL,
  ativo INTEGER NOT NULL DEFAULT 1, palavras_chave TEXT DEFAULT '', prioridade INTEGER DEFAULT 0,
@@ -548,54 +553,64 @@ Instruções importantes:
 {prompt}"""
     return base.strip()
 
+def _groq_payload(m: str, messages: list, temperatura, max_saida: int, simples: bool = False) -> dict:
+    """Monta o payload. Modelos gpt-oss sao de raciocinio: parte do limite de tokens
+    e gasta pensando, entao usamos max_completion_tokens com folga e reasoning_effort baixo."""
+    p = {"model": m, "temperature": float(temperatura or 0.7), "messages": messages}
+    if m.startswith("openai/gpt-oss") and not simples:
+        p["max_completion_tokens"] = max(int(max_saida), 1500)
+        p["reasoning_effort"] = "low"
+    else:
+        p["max_tokens"] = int(max_saida)
+    return p
+
+async def _groq_completar(client, headers: dict, m: str, messages: list, temperatura, max_saida: int, rotulo: str = "") -> str:
+    """Chama um modelo. Devolve texto NAO vazio ou levanta excecao (para cair no proximo modelo)."""
+    for simples in (False, True):   # 2a tentativa: sem parametros opcionais, caso a Groq rejeite algum
+        payload = _groq_payload(m, messages, temperatura, max_saida, simples)
+        resp = await client.post(GROQ_API_URL, headers=headers, json=payload)
+        if resp.status_code == 400 and not simples:
+            try:
+                msg_erro = resp.json().get("error", {}).get("message", "")
+            except Exception:
+                msg_erro = resp.text[:200]
+            print(f"⚠️ {rotulo}Modelo {m} retornou 400: {msg_erro} — repetindo sem parametros opcionais")
+            continue
+        resp.raise_for_status()
+        data = resp.json()
+        choice = (data.get("choices") or [{}])[0]
+        texto = ((choice.get("message") or {}).get("content") or "").strip()
+        if not texto:
+            usage = (data.get("usage") or {}).get("completion_tokens_details") or {}
+            raise ValueError(f"resposta vazia (finish_reason={choice.get('finish_reason')}, reasoning_tokens={usage.get('reasoning_tokens')})")
+        return texto
+    raise ValueError("Groq rejeitou o payload (400)")
+
 async def chamar_groq(system_prompt: str, historico: list, groq_key: str, temperatura: float, modelo: str) -> str:
     messages = [{"role": "system", "content": system_prompt}]
     for msg in historico[-10:]:
         role = "assistant" if msg["role"] == "assistant" else "user"
         messages.append({"role": role, "content": msg["content"] or ""})
 
-    headers = {
-        "Authorization": f"Bearer {groq_key}",
-        "Content-Type": "application/json"
-    }
+    headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
 
-    # Monta lista de modelos: tenta o configurado primeiro, depois os fallbacks
     modelos_para_tentar = []
-    if modelo and modelo not in GROQ_MODELOS_FALLBACK:
-        modelos_para_tentar.append(modelo)
-    elif modelo:
+    if modelo:
         modelos_para_tentar.append(modelo)
     for m in GROQ_MODELOS_FALLBACK:
         if m not in modelos_para_tentar:
             modelos_para_tentar.append(m)
 
     ultimo_erro = None
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=45) as client:
         for m in modelos_para_tentar:
-            payload = {
-                "model": m,
-                "temperature": float(temperatura or 0.7),
-                "max_tokens": 500,
-                "messages": messages
-            }
             try:
-                resp = await client.post(GROQ_API_URL, headers=headers, json=payload)
-                if resp.status_code == 400:
-                    erro_body = resp.json()
-                    print(f"⚠️ Modelo {m} retornou 400: {erro_body.get('error', {}).get('message', '')} — tentando próximo...")
-                    ultimo_erro = erro_body
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
+                texto = await _groq_completar(client, headers, m, messages, temperatura, 500)
                 if m != modelo:
                     print(f"✅ Usando modelo fallback: {m}")
-                return data["choices"][0]["message"]["content"].strip()
-            except httpx.HTTPStatusError as e:
-                print(f"⚠️ Erro HTTP com modelo {m}: {e} — tentando próximo...")
-                ultimo_erro = str(e)
-                continue
+                return texto
             except Exception as e:
-                print(f"⚠️ Erro inesperado com modelo {m}: {e} — tentando próximo...")
+                print(f"⚠️ Modelo {m} falhou: {e} — tentando próximo...")
                 ultimo_erro = str(e)
                 continue
 
@@ -608,8 +623,12 @@ async def enviar_whatsapp(numero: str, texto: str = None, midia_url: str = None,
             payload["videoUrl"] = midia_url
         else:
             payload["imageUrl"] = midia_url
+    if not (payload["message"] or "").strip() and not midia_url:
+        raise ValueError("enviar_whatsapp: mensagem vazia — envio abortado")
     async with httpx.AsyncClient(timeout=45) as client:
-        await client.post(f"{BAILEYS_URL}/disparar", json=payload)
+        r = await client.post(f"{BAILEYS_URL}/disparar", json=payload)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Baileys /disparar retornou {r.status_code}: {r.text[:200]}")
 
 # ─────────────────────────────────────────
 #  IA — processador de mensagens (ex ia.py)
@@ -631,6 +650,25 @@ async def processar_mensagem(payload: dict, conn):
     if not usuario_id:
         print(f"🔴 ERRO CRÍTICO: usuario_id ausente no payload! Chaves recebidas: {list(payload.keys())}")
         return
+
+    # ── Resolução de LID → telefone real ─────────────────────────────────
+    # O WhatsApp pode entregar a resposta como "<digitos>@lid", que NÃO é o telefone.
+    # Prioridade: telefone resolvido pelo Baileys (phoneJid) → tabela lid_map → LID cru.
+    lid_original = payload.get("lid") or (jid if jid.endswith("@lid") else "")
+    phone_jid    = payload.get("phoneJid") or ""
+    if phone_jid.endswith("@s.whatsapp.net"):
+        jid = phone_jid
+        if lid_original:
+            try:
+                db_exec(conn, "INSERT INTO lid_map (usuario_id, lid, telefone) VALUES (%s,%s,%s) ON CONFLICT(usuario_id, lid) DO UPDATE SET telefone=excluded.telefone",
+                        (usuario_id, lid_original, re.sub(r"\D", "", phone_jid)))
+            except Exception as e:
+                print(f"⚠️ Falha ao gravar lid_map: {e}")
+    elif jid.endswith("@lid"):
+        mapa = db_one(conn, "SELECT telefone FROM lid_map WHERE usuario_id=%s AND lid=%s", (usuario_id, jid))
+        if mapa:
+            print(f"🔄 LID resolvido (lid_map): {jid} → {mapa['telefone']}")
+            jid = f"{mapa['telefone']}@s.whatsapp.net"
 
     # Mantém o JID completo para envio correto (@lid ou @s.whatsapp.net)
     # O número puro é usado para buscas no banco (ignora sufixo @lid/@s.whatsapp.net)
@@ -693,10 +731,33 @@ async def processar_mensagem(payload: dict, conn):
                 contact = db_one(conn, "SELECT id FROM contacts WHERE usuario_id=%s AND (nome ILIKE %s OR empresa ILIKE %s)", (usuario_id, f"%{push_name}%", f"%{push_name}%"))
                 if contact:
                     print(f"✅ Contato encontrado pelo pushName '{push_name}'")
+        # Fallback p/ LID não resolvido: se houver EXATAMENTE UMA conversa nossa aguardando
+        # resposta (sem nenhuma msg do contato) nas últimas 48h, assume que é ela.
+        # Desligado por padrão (risco de associar um desconhecido). Ative com LID_FALLBACK_UNICO=1.
+        if not contact and jid.endswith("@lid") and os.getenv("LID_FALLBACK_UNICO") == "1":
+            pend = db_all(conn,
+                "SELECT c.id AS conv_id, c.contact_id, c.jid FROM conversations c "
+                "WHERE c.usuario_id=%s AND c.status='ativa' AND c.contact_id IS NOT NULL "
+                "AND c.criado_em >= datetime('now','-48 hours') "
+                "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.role='user')",
+                (usuario_id,))
+            if len(pend) == 1:
+                p0 = dict(pend[0])
+                print(f"🧩 LID {jid} associado à única conversa pendente (conv={p0['conv_id']})")
+                tel = re.sub(r"@.*", "", p0["jid"] or "")
+                if tel:
+                    try:
+                        db_exec(conn, "INSERT INTO lid_map (usuario_id, lid, telefone) VALUES (%s,%s,%s) ON CONFLICT(usuario_id, lid) DO UPDATE SET telefone=excluded.telefone", (usuario_id, jid, tel))
+                    except Exception as e:
+                        print(f"⚠️ Falha ao gravar lid_map: {e}")
+                    jid = p0["jid"]; numero = jid; numero_puro = tel
+                contact = {"id": p0["contact_id"]}
+            elif len(pend) > 1:
+                print(f"⚠️ LID {jid}: {len(pend)} conversas pendentes — ambíguo, não associado")
         contact_id = contact["id"] if contact else None
         # Se o contato não existe na base, ignora completamente — IA não responde desconhecidos
         if not contact_id:
-            print(f"🚫 Contato {numero_puro} não está na base do sistema — ignorando mensagem")
+            print(f"🚫 Contato {numero_puro} (jid={jid}, pushName={payload.get('pushName','')!r}) não está na base do sistema — ignorando mensagem")
             return
         conv = db_exec(conn,
             "INSERT INTO conversations (usuario_id, contact_id, jid, status, modo) VALUES (%s,%s,%s,'ativa','ia') RETURNING *",
@@ -704,10 +765,12 @@ async def processar_mensagem(payload: dict, conn):
     else:
         print(f"♻️  Conversa existente id={conv['id']} para {numero_puro}")
         # Atualiza o JID caso tenha mudado de @lid para @s.whatsapp.net ou vice-versa
-        if conv["jid"] != jid:
+        if conv["jid"] != jid and not (jid.endswith("@lid") and (conv["jid"] or "").endswith("@s.whatsapp.net")):
             print(f"🔄 JID atualizado: {conv['jid']} → {jid}")
             db_exec(conn, "UPDATE conversations SET jid=%s WHERE id=%s", (jid, conv["id"]))
     conv = dict(conv)
+    if jid.endswith("@lid") and (conv.get("jid") or "").endswith("@s.whatsapp.net"):
+        numero = conv["jid"]   # responde no telefone real, não no LID
 
     db_exec(conn,
         "INSERT INTO messages (conversation_id, role, content) VALUES (%s,'user',%s)",
@@ -849,36 +912,21 @@ Regras: seja natural, curto (máx 3 linhas), não pareça spam, personalize pelo
             modelos_para_tentar.append(m)
 
     headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user",   "content": "Gere a mensagem de abertura agora. Responda somente com o texto da mensagem."}
+    ]
     ultimo_erro = None
 
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=45) as client:
         for m in modelos_para_tentar:
-            payload = {
-                "model": m,
-                "temperature": float(cfg.get("temperatura") or 0.7),
-                "max_tokens": 200,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user",   "content": "Gere a mensagem de abertura agora."}
-                ]
-            }
             try:
-                resp = await client.post(GROQ_API_URL, headers=headers, json=payload)
-                if resp.status_code == 400:
-                    erro_body = resp.json()
-                    print(f"⚠️ [abertura] Modelo {m} retornou 400: {erro_body.get('error', {}).get('message', '')} — tentando próximo...")
-                    ultimo_erro = erro_body
-                    continue
-                resp.raise_for_status()
+                texto = await _groq_completar(client, headers, m, messages, cfg.get("temperatura"), 300, "[abertura] ")
                 if m != modelo_cfg:
                     print(f"✅ [abertura] Usando modelo fallback: {m}")
-                return resp.json()["choices"][0]["message"]["content"].strip()
-            except httpx.HTTPStatusError as e:
-                print(f"⚠️ [abertura] Erro HTTP com modelo {m}: {e} — tentando próximo...")
-                ultimo_erro = str(e)
-                continue
+                return texto
             except Exception as e:
-                print(f"⚠️ [abertura] Erro inesperado com modelo {m}: {e} — tentando próximo...")
+                print(f"⚠️ [abertura] Modelo {m} falhou: {e} — tentando próximo...")
                 ultimo_erro = str(e)
                 continue
 
@@ -1008,7 +1056,9 @@ async def processar_contato_campanha(campaign_id: int, contact_id: int, usuario_
 
         # Sem conversa prévia — gera mensagem de abertura normal
         print("🤖 Gerando mensagem abertura...")
-        msg_abertura = await gerar_mensagem_abertura(cfg, contato, groq_key)
+        msg_abertura = (await gerar_mensagem_abertura(cfg, contato, groq_key) or "").strip()
+        if not msg_abertura:
+            raise ValueError("IA devolveu mensagem de abertura vazia — envio abortado")
         print(f"✅ Mensagem: {msg_abertura[:60]}")
 
         print(f"📤 Enviando via Baileys...")
