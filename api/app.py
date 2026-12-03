@@ -370,6 +370,32 @@ def db_exec(conn, sql, params=()):
 # Banco SQLite: cria tabelas e índices automaticamente no primeiro start.
 init_db()
 
+# --- USUARIO INICIAL VIA ENV (ADMIN_EMAIL / ADMIN_SENHA / ADMIN_NOME) ---
+def seed_admin_user():
+    email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+    senha = os.getenv("ADMIN_SENHA", "")
+    nome  = os.getenv("ADMIN_NOME", "Admin").strip() or "Admin"
+    if not email or not senha:
+        return
+    import bcrypt as _bc
+    conn = connect()
+    try:
+        conn.execute("INSERT OR IGNORE INTO planos (nome) VALUES ('Free')")
+        plano = conn.execute("SELECT id FROM planos WHERE nome='Free' LIMIT 1").fetchone()
+        plano_id = plano[0] if plano else None
+        h = _bc.hashpw(senha.encode(), _bc.gensalt()).decode()
+        existe = conn.execute("SELECT id FROM usuarios WHERE lower(email)=?", (email,)).fetchone()
+        if existe:
+            conn.execute("UPDATE usuarios SET senha_hash=?, ativo=1 WHERE id=?", (h, existe[0]))
+        else:
+            conn.execute("INSERT INTO usuarios (nome,email,senha_hash,plano_id) VALUES (?,?,?,?)", (nome, email, h, plano_id))
+        conn.commit()
+        print(f"[seed] usuario admin pronto: {email}", flush=True)
+    finally:
+        conn.close()
+
+seed_admin_user()
+
 # ─────────────────────────────────────────
 #  AUTH HELPERS
 # ─────────────────────────────────────────
