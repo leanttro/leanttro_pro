@@ -111,8 +111,8 @@ CREATE TABLE IF NOT EXISTS service_catalog (
 );
 CREATE TABLE IF NOT EXISTS prospector_settings (
  id INTEGER PRIMARY KEY AUTOINCREMENT, usuario_id INTEGER NOT NULL UNIQUE,
- limite_tokens_diario INTEGER NOT NULL DEFAULT 100000, modelo_economico TEXT DEFAULT 'llama-3.1-8b-instant',
- modelo_avancado TEXT DEFAULT 'llama-3.3-70b-versatile', diagnostico_automatico INTEGER DEFAULT 0,
+ limite_tokens_diario INTEGER NOT NULL DEFAULT 100000, modelo_economico TEXT DEFAULT 'openai/gpt-oss-20b',
+ modelo_avancado TEXT DEFAULT 'openai/gpt-oss-120b', diagnostico_automatico INTEGER DEFAULT 0,
  exigir_aprovacao_envio INTEGER DEFAULT 1, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
  FOREIGN KEY(usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
 );
@@ -325,12 +325,9 @@ GATILHOS_PARADA_PADRAO = ["não quero", "nao quero", "para", "chega", "sai", "re
 
 # Modelos Groq em ordem de preferência (fallback automático)
 GROQ_MODELOS_FALLBACK = [
-    "llama-3.1-8b-instant",       # rápido, estável
-    "llama-3.3-70b-versatile",    # mais capaz
-    "gemma2-9b-it",               # fallback adicional
-    # modelos abaixo removidos (decommissioned pela Groq):
-    # "llama3-8b-8192"
-    # "mixtral-8x7b-32768"
+    "openai/gpt-oss-20b",         # rapido e economico
+    "openai/gpt-oss-120b",        # mais capaz
+    # openai/gpt-oss-20b, openai/gpt-oss-120b e openai/gpt-oss-120b foram desligados pela Groq
 ]
 
 # ─────────────────────────────────────────
@@ -396,6 +393,25 @@ def seed_admin_user():
 
 seed_admin_user()
 
+# --- MIGRACAO: troca modelos Groq desligados por modelos ativos ---
+def migrar_modelos_groq():
+    conn = connect()
+    try:
+        trocas = {"llama-3.1-8b-instant": "openai/gpt-oss-20b",
+                  "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+                  "gemma2-9b-it": "openai/gpt-oss-20b"}
+        for velho, novo in trocas.items():
+            conn.execute("UPDATE ai_config SET modelo=? WHERE modelo=?", (novo, velho))
+            conn.execute("UPDATE prospector_settings SET modelo_economico=? WHERE modelo_economico=?", (novo, velho))
+            conn.execute("UPDATE prospector_settings SET modelo_avancado=? WHERE modelo_avancado=?", (novo, velho))
+        conn.commit()
+    except Exception as e:
+        print(f"[migracao modelos] {e}", flush=True)
+    finally:
+        conn.close()
+
+migrar_modelos_groq()
+
 # ─────────────────────────────────────────
 #  AUTH HELPERS
 # ─────────────────────────────────────────
@@ -439,7 +455,7 @@ class AIConfigBody(BaseModel):
     persona_nome: Optional[str] = "Assistente"
     prompt_sistema: Optional[str] = None
     temperatura: Optional[float] = 0.7
-    modelo: Optional[str] = "llama-3.1-8b-instant"
+    modelo: Optional[str] = "openai/gpt-oss-20b"
     produto_nome: Optional[str] = None
     produto_descricao: Optional[str] = None
     produto_preco: Optional[str] = None
@@ -766,7 +782,7 @@ async def processar_mensagem(payload: dict, conn):
     groq_key      = get_groq_key(usuario)
     system_prompt = montar_system_prompt(cfg, usuario)
     temperatura   = float(cfg.get("temperatura") or 0.7)
-    modelo        = cfg.get("modelo") or "llama-3.1-8b-instant"
+    modelo        = cfg.get("modelo") or "openai/gpt-oss-20b"
 
     print(f"🤖 Chamando Groq modelo={modelo} conv={conv['id']}")
     try:
@@ -826,7 +842,7 @@ Crie uma PRIMEIRA mensagem de prospecção no WhatsApp para {nome}{f' da empresa
 Ofereça: {produto}
 Regras: seja natural, curto (máx 3 linhas), não pareça spam, personalize pelo nome/empresa."""
 
-    modelo_cfg = cfg.get("modelo") or "llama-3.1-8b-instant"
+    modelo_cfg = cfg.get("modelo") or "openai/gpt-oss-20b"
     modelos_para_tentar = [modelo_cfg]
     for m in GROQ_MODELOS_FALLBACK:
         if m not in modelos_para_tentar:
@@ -966,7 +982,7 @@ async def processar_contato_campanha(campaign_id: int, contact_id: int, usuario_
 
             system_prompt = montar_system_prompt(cfg, usuario)
             temperatura   = float(cfg.get("temperatura") or 0.7)
-            modelo        = cfg.get("modelo") or "llama-3.1-8b-instant"
+            modelo        = cfg.get("modelo") or "openai/gpt-oss-20b"
 
             try:
                 msg_cont = await chamar_groq(system_prompt, historico_cont, groq_key, temperatura, modelo)
@@ -1156,7 +1172,7 @@ async def worker_followups():
                 try:
                     system_prompt = montar_system_prompt(cfg, usuario)
                     temperatura   = float(cfg.get("temperatura") or 0.7)
-                    modelo        = cfg.get("modelo") or "llama-3.1-8b-instant"
+                    modelo        = cfg.get("modelo") or "openai/gpt-oss-20b"
 
                     # Adiciona instrução de follow-up no histórico sem alterar o system prompt
                     historico_fu = historico + [{"role": "user", "content": "[INSTRUÇÃO INTERNA: A pessoa não respondeu ainda. Mande um follow-up curto e natural, sem repetir a apresentação. Apenas retome o contato de forma leve, como se fosse uma mensagem humana.]"}]
@@ -1694,8 +1710,8 @@ class ServiceItemBody(BaseModel):
 
 class AISettingsBody(BaseModel):
     limite_tokens_diario: int = 100000
-    modelo_economico: str = "llama-3.1-8b-instant"
-    modelo_avancado: str = "llama-3.3-70b-versatile"
+    modelo_economico: str = "openai/gpt-oss-20b"
+    modelo_avancado: str = "openai/gpt-oss-120b"
 
 class DiscoveryRuleBody(BaseModel):
     nome: str
@@ -2315,7 +2331,7 @@ async def diagnosticar_lead(lead_id:int,user=Depends(get_current_user),conn=Depe
     limit=int(setting["limite_tokens_diario"]) if setting else 100000
     used_row=db_one(conn,"SELECT tokens_estimados FROM ai_usage_daily WHERE usuario_id=%s AND data=%s",(user["id"],date.today().isoformat()))
     used=int(used_row["tokens_estimados"] or 0) if used_row else 0
-    model=(setting["modelo_economico"] if setting else "llama-3.1-8b-instant")
+    model=(setting["modelo_economico"] if setting else "openai/gpt-oss-20b")
     # Estimativa conservadora antes da chamada: se exceder, não consome tokens.
     estimate=max(1,(len(json.dumps(diag,ensure_ascii=False))+len(json.dumps(services,ensure_ascii=False))+1000)//4)
     if potential < 40 or digital < 20:
@@ -2480,7 +2496,7 @@ O Prospector IA automatiza a prospecção de clientes pelo WhatsApp. A IA entra 
    - Mídia de abertura: imagem/vídeo enviado junto com a primeira mensagem
    - Mídia de fechamento: enviada quando o lead demonstra interesse
    - Follow-ups: quantidade e intervalo (em horas) entre tentativas automáticas
-   - Modelo de IA: llama-3.1-8b-instant (rápido) ou llama-3.3-70b-versatile (mais capaz)
+   - Modelo de IA: openai/gpt-oss-20b (rápido) ou openai/gpt-oss-120b (mais capaz)
    - Temperatura: controla criatividade da IA (0 = conservador, 1 = criativo)
 
 5. LEADS (Prospecção Automática)
@@ -2546,7 +2562,7 @@ Exemplos DADOS: "quantos leads tenho", "listar contatos", "leads de SP", "qual c
 Responda APENAS: SISTEMA ou DADOS"""
 
     try:
-        categoria = await chamar_groq(classificador, [{"role": "user", "content": pergunta}], GROQ_API_KEY, 0.0, "llama-3.1-8b-instant")
+        categoria = await chamar_groq(classificador, [{"role": "user", "content": pergunta}], GROQ_API_KEY, 0.0, "openai/gpt-oss-20b")
         categoria = categoria.strip().upper()
     except Exception:
         categoria = "DADOS"
@@ -2554,7 +2570,7 @@ Responda APENAS: SISTEMA ou DADOS"""
     # ── Passo 2a: pergunta sobre o sistema → responde com conhecimento ──
     if "SISTEMA" in categoria:
         try:
-            resposta = await chamar_groq(SISTEMA_CONHECIMENTO, [{"role": "user", "content": pergunta}], GROQ_API_KEY, 0.4, "llama-3.1-8b-instant")
+            resposta = await chamar_groq(SISTEMA_CONHECIMENTO, [{"role": "user", "content": pergunta}], GROQ_API_KEY, 0.4, "openai/gpt-oss-20b")
             return {"resposta": resposta, "sql": None, "total": None}
         except Exception as e:
             raise HTTPException(500, f"Erro ao responder: {str(e)}")
@@ -2589,7 +2605,7 @@ Regras OBRIGATÓRIAS:
 - Se não entender a pergunta, retorne: SELECT 'Não entendi a pergunta' as resposta"""
 
     try:
-        sql = await chamar_groq(system_sql, [{"role": "user", "content": pergunta}], GROQ_API_KEY, 0.1, "llama-3.3-70b-versatile")
+        sql = await chamar_groq(system_sql, [{"role": "user", "content": pergunta}], GROQ_API_KEY, 0.1, "openai/gpt-oss-120b")
         sql = sql.strip().rstrip(";")
 
         sql_upper = sql.upper()
@@ -2609,7 +2625,7 @@ Regras OBRIGATÓRIAS:
             resposta_sql = json.dumps(resultado[:10], ensure_ascii=False, default=str)
             system2  = "Você é um assistente. Responda a pergunta do usuário com base nos dados fornecidos. Seja direto e claro, em português."
             contexto = f"Pergunta: {pergunta}\nDados: {resposta_sql}"
-            resposta = await chamar_groq(system2, [{"role": "user", "content": contexto}], GROQ_API_KEY, 0.5, "llama-3.1-8b-instant")
+            resposta = await chamar_groq(system2, [{"role": "user", "content": contexto}], GROQ_API_KEY, 0.5, "openai/gpt-oss-20b")
 
             return {"sql": sql, "resultado": resultado, "resposta": resposta, "total": len(resultado)}
         else:
