@@ -23,6 +23,9 @@ import redis.asyncio as aioredis
 # --- SQLITE EMBUTIDO: banco, schema e migrações ---
 DB_PATH = os.getenv("DB_PATH", "/data/db.sqlite")
 
+# Janela de horário (horario_inicio/fim): DESLIGADA por padrão. Ligue com RESPEITAR_HORARIO=1.
+RESPEITAR_HORARIO = os.getenv("RESPEITAR_HORARIO", "0") == "1"
+
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS planos (
@@ -700,7 +703,7 @@ async def processar_mensagem(payload: dict, conn):
         h_fim_raw = cfg.get("horario_fim")
         h_ini = h_ini_raw if isinstance(h_ini_raw, time) else time.fromisoformat(str(h_ini_raw or "08:00"))
         h_fim = h_fim_raw if isinstance(h_fim_raw, time) else time.fromisoformat(str(h_fim_raw or "18:00"))
-        if not (h_ini <= agora <= h_fim):
+        if RESPEITAR_HORARIO and not (h_ini <= agora <= h_fim):
             print(f"⏰ Fora do horário ({h_ini}–{h_fim}), agora={agora} — ignorando")
             return
     except Exception as e:
@@ -979,7 +982,7 @@ async def processar_contato_campanha(campaign_id: int, contact_id: int, usuario_
             else:
                 h_fim = time.fromisoformat(str(h_fim_raw))
             print(f"🕐 agora={agora} janela={h_ini}-{h_fim}")
-            if not (h_ini <= agora <= h_fim):
+            if RESPEITAR_HORARIO and not (h_ini <= agora <= h_fim):
                 print("⏰ Fora do horário — contato volta para a fila")
                 redis_retry = await aioredis.from_url(REDIS_URL)
                 await redis_retry.rpush("fila_campanha", json.dumps({"campaign_id":campaign_id,"contact_id":contact_id,"usuario_id":usuario_id,"velocidade":60}))
