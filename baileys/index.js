@@ -22,6 +22,16 @@ for (const nivel of ['log', 'info', 'warn']) {
     }
 }
 
+// ── Armazenamento p/ reenvio (getMessage) e contador de retries ──
+const msgStore = new Map()
+const _retry = new Map()
+const retryCache = {
+    get: (k) => _retry.get(k),
+    set: (k, v) => { _retry.set(k, v) },
+    del: (k) => { _retry.delete(k) },
+    flushAll: () => _retry.clear()
+}
+
 const app = express()
 app.use(cors())
 app.use(express.json({ limit: '50mb' }))
@@ -96,13 +106,28 @@ async function connectToWhatsApp() {
     const sock = makeWASocket({
         version,
         auth: state,
-        logger: pino({ level: 'silent' }), 
+        logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' }),   // warn mostra erros de decriptação/sessão
         printQRInTerminal: false,
         browser: ["Ubuntu", "Chrome", "122.0.0"],   // ← versão corrigida
         generateHighQualityLinkPreview: true,
-        syncFullHistory: false
+        syncFullHistory: false,
+        // Sem isto, o reenvio (retry) pedido pelo destinatário falha e a mensagem
+        // fica como "Aguardando mensagem" no celular dele e no seu.
+        getMessage: async (key) => msgStore.get(key.id)?.message || undefined,
+        msgRetryCounterCache: retryCache
     })
     currentSock = sock
+
+    // Guarda o que enviamos para poder reenviar quando o destinatário pedir retry
+    const _enviar = sock.sendMessage.bind(sock)
+    sock.sendMessage = async (...args) => {
+        const r = await _enviar(...args)
+        if (r?.key?.id) {
+            msgStore.set(r.key.id, r)
+            if (msgStore.size > 1000) msgStore.delete(msgStore.keys().next().value)
+        }
+        return r
+    }
 
     sock.ev.on('connection.update', async (update) => {
         if (sock !== currentSock) return   // socket antigo (apos logout/troca de numero)
