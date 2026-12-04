@@ -51,7 +51,7 @@ const io = new Server(httpServer, {
 // recriamos o socket.
 // =====================================================================
 const AUTOCURA = process.env.AUTOCURA !== '0'
-const AUTOCURA_LIMITE = parseInt(process.env.AUTOCURA_LIMITE || '6')          // nº de falhas...
+const AUTOCURA_LIMITE = parseInt(process.env.AUTOCURA_LIMITE || '8')          // nº de falhas...
 const AUTOCURA_JANELA_MS = 3 * 60 * 1000                                       // ...dentro de 3 min
 const AUTOCURA_COOLDOWN_MS = 5 * 60 * 1000                                     // intervalo mínimo entre curas
 let falhasDecrypt = []
@@ -89,25 +89,19 @@ const logStream = {
     write(line) {
         try {
             const o = JSON.parse(line)
-            if (o && o.msg === 'failed to decrypt message') registrarFalhaDecrypt('baileys')
+            // Só conta MAC inválido em conversa 1:1 recebida. "No session record", PreKey, grupos e
+            // mensagens fromMe (sincronização do seu celular) NÃO indicam sessão corrompida — e apagar
+            // sessões por causa deles só piora.
+            if (o && o.msg === 'failed to decrypt message'
+                && /Bad MAC/i.test(o.err?.message || '')
+                && !o.key?.fromMe && !String(o.key?.remoteJid || '').endsWith('@g.us')) {
+                registrarFalhaDecrypt('baileys')
+            }
         } catch (e) {}
         process.stdout.write(line)
     }
 }
 const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' }, logStream)
-
-// O libsignal imprime "Bad MAC" direto no console.error — conta também (máx. 1 por segundo)
-let _ultimoBadMac = 0
-const _consoleError = console.error.bind(console)
-console.error = (...args) => {
-    try {
-        if (typeof args[0] === 'string' && args[0].includes('Bad MAC') && Date.now() - _ultimoBadMac > 1000) {
-            _ultimoBadMac = Date.now()
-            registrarFalhaDecrypt('libsignal')
-        }
-    } catch (e) {}
-    _consoleError(...args)
-}
 
 // Nunca deixa o processo cair por erro solto
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e?.message || e))
@@ -176,6 +170,7 @@ async function transcreverAudio(buffer, mime, usuarioId) {
     const resp = await fetch(`${AUDIO_URL}?usuario_id=${usuarioId}`, { method: 'POST', body: form })
     if (!resp.ok) throw new Error(`API respondeu ${resp.status}`)
     const data = await resp.json()
+    if (!data.ok) console.error(`🔴 API de áudio recusou: erro=${data.erro || 'desconhecido'}`)
     return (data.texto || '').trim()
 }
 let sockGlobal
@@ -396,7 +391,7 @@ async function _conectar() {
     })
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return
+        if (type !== 'notify') { console.log(`ℹ️ messages.upsert ignorado (type=${type}, ${messages.length} msg)`); return }
         if (sock !== currentSock) return
         for (const m of messages) {
             try { await processarMensagem(m) } catch (e) { console.error('Erro ao processar mensagem:', e?.message || e) }
@@ -412,6 +407,7 @@ async function _conectar() {
         }
 
         const remoteJid = msg.key.remoteJid
+        console.log(`📥 Mensagem recebida: tipo=${Object.keys(msg.message)[0]} de=${remoteJid} fromMe=${!!msg.key.fromMe}`)
 
         // Ignora grupos (@g.us) — responde APENAS no privado
         if (remoteJid.endsWith('@g.us')) return
@@ -450,7 +446,9 @@ async function _conectar() {
             }
         } else if (audioMsg) {
             try {
+                console.log(`🎤 Áudio recebido (${audioMsg.seconds || '?'}s) de ${remoteJid} — baixando...`)
                 const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage })
+                console.log(`🎤 Áudio baixado: ${buffer.length} bytes`)
                 const base64 = buffer.toString('base64')
                 const mime   = audioMsg.mimetype || 'audio/ogg; codecs=opus'
                 io.emit('nova_mensagem', { remoteJid, pushName, fromMe, mediaType: 'audio', mediaBase64: `data:${mime};base64,${base64}` })
@@ -464,6 +462,7 @@ async function _conectar() {
                         try {
                             const usuarioId = parseInt(process.env.USUARIO_ID || '1')
                             await sock.sendPresenceUpdate('composing', remoteJid)
+                            console.log(`🎙️ Enviando áudio para transcrição: ${AUDIO_URL}`)
                             const texto = await transcreverAudio(buffer, mime.split(';')[0], usuarioId)
                             await sock.sendPresenceUpdate('paused', remoteJid)
                             if (!texto) { console.log(`🎙️ Áudio sem fala reconhecida (${remoteJid})`); return }
@@ -473,11 +472,13 @@ async function _conectar() {
                             console.log(`🎙️ Transcrição enviada para ${remoteJid} (${texto.length} caracteres)`)
                         } catch (e) {
                             // falha silenciosa: nunca manda erro para o cliente
-                            console.error('Erro ao transcrever áudio:', e.message)
+                            console.error(`❌ Erro ao transcrever áudio (${AUDIO_URL}):`, e.message)
                         }
                     })()
                 }
             } catch(e) {
+                console.error(`❌ ERRO ao baixar/decifrar áudio de ${remoteJid}:`, e?.message || e)
+                registrarFalhaDecrypt('download-audio')
                 io.emit('nova_mensagem', { remoteJid, pushName, fromMe, text: '🎵 Áudio (erro ao baixar)' })
             }
         } else if (stickerMsg) {
@@ -494,7 +495,9 @@ async function _conectar() {
                 const ehLid = remoteJid.endsWith('@lid')
                 let phoneJid = null
                 if (ehLid) {
-                    const candidato = msg.key.senderPn || msg.key.participantPn || msg.key.remoteJidAlt || lidMap[remoteJid]
+                    let viaRepo = null
+                    try { viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid) } catch (e) {}
+                    const candidato = msg.key.remoteJidAlt || msg.key.senderPn || msg.key.participantPn || viaRepo || lidMap[remoteJid]
                     if (candidato && candidato.endsWith('@s.whatsapp.net')) {
                         phoneJid = candidato
                         lidMap[remoteJid] = candidato
