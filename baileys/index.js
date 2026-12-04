@@ -1,4 +1,4 @@
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } from '@whiskeysockets/baileys'
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, normalizeMessageContent } from '@whiskeysockets/baileys'
 import { Boom } from '@hapi/boom'
 import axios from 'axios'
 import qrcode from 'qrcode-terminal'
@@ -50,7 +50,9 @@ const io = new Server(httpServer, {
 // criptográficas (mantém creds.json = continua logado, sem novo QR) e
 // recriamos o socket.
 // =====================================================================
-const AUTOCURA = process.env.AUTOCURA !== '0'
+// DESLIGADA por padrão: no Baileys 7 (LID) apagar sessões com o socket vivo piora os erros.
+// O próprio Baileys já pede reenvio (retry) ao remetente. Ligue só com AUTOCURA=1.
+const AUTOCURA = process.env.AUTOCURA === '1'
 const AUTOCURA_LIMITE = parseInt(process.env.AUTOCURA_LIMITE || '8')          // nº de falhas...
 const AUTOCURA_JANELA_MS = 3 * 60 * 1000                                       // ...dentro de 3 min
 const AUTOCURA_COOLDOWN_MS = 5 * 60 * 1000                                     // intervalo mínimo entre curas
@@ -163,6 +165,7 @@ const TRANSCREVER_AUDIOS = process.env.TRANSCREVER_AUDIOS !== '0'
 const TRANSCRICAO_CABECALHO = process.env.TRANSCRICAO_CABECALHO || '🤖 *TRANSCRIÇÃO IA* — seu áudio, por escrito:'
 const AUDIO_URL = (process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem').replace('/webhook/mensagem', '/webhook/audio')
 const audiosJaTratados = new Set()
+const idsProcessados = new Set()
 
 async function transcreverAudio(buffer, mime, usuarioId) {
     const form = new FormData()
@@ -390,11 +393,25 @@ async function _conectar() {
         }
     })
 
+    // IMPORTANTE: mensagens que chegam enquanto o bot estava desconectado/reconectando vêm como
+    // type='append' (fila offline). Antes elas eram IGNORADAS — e era aí que sumiam os áudios.
+    // Agora processamos as recentes (últimos 10 min) que não sejam suas.
+    const JANELA_APPEND_MS = 10 * 60 * 1000
+    const tsMs = (t) => {
+        const n = (t && typeof t === 'object' && typeof t.toNumber === 'function') ? t.toNumber() : Number(t)
+        return n ? n * 1000 : 0
+    }
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') { console.log(`ℹ️ messages.upsert ignorado (type=${type}, ${messages.length} msg)`); return }
         if (sock !== currentSock) return
         for (const m of messages) {
-            try { await processarMensagem(m) } catch (e) { console.error('Erro ao processar mensagem:', e?.message || e) }
+            try {
+                if (type !== 'notify') {
+                    const idade = Date.now() - tsMs(m.messageTimestamp)
+                    if (!m.message || m.key?.fromMe || !tsMs(m.messageTimestamp) || idade > JANELA_APPEND_MS) continue
+                    console.log(`📬 Mensagem da fila offline (type=${type}, ${Math.round(idade / 1000)}s atrás) — processando`)
+                }
+                await processarMensagem(m)
+            } catch (e) { console.error('Erro ao processar mensagem:', e?.message || e) }
         }
     })
 
@@ -404,6 +421,17 @@ async function _conectar() {
             // mensagem que não foi descriptografada (Bad MAC etc.): o log já conta p/ a autocura
             console.log(`⚠️ Mensagem sem conteúdo (falha ao descriptografar) id=${msg.key.id} de ${msg.key.remoteJid}`)
             return
+        }
+
+        // Desembrulha mensagens temporárias / "ver uma vez" (senão o áudio nem é reconhecido)
+        msg = { ...msg, message: normalizeMessageContent(msg.message) || msg.message }
+
+        // Evita tratar duas vezes a mesma mensagem (ex.: chegou como append e depois como notify)
+        const idUnico = msg.key.id
+        if (idUnico) {
+            if (idsProcessados.has(idUnico)) return
+            idsProcessados.add(idUnico)
+            if (idsProcessados.size > 2000) idsProcessados.delete(idsProcessados.values().next().value)
         }
 
         const remoteJid = msg.key.remoteJid
