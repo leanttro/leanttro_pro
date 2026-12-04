@@ -53,6 +53,24 @@ async function limparQRnoRedis() {
 }
 
 const TYPEBOT_URL = process.env.TYPEBOT_URL
+
+// ── Transcrição de áudio (NOVO) ───────────────────────────────────────────────
+// Liga/desliga com TRANSCREVER_AUDIOS=0 (padrão: ligado).
+// Quando alguém envia áudio no privado, a API transcreve (Groq Whisper) e a
+// transcrição é enviada de volta na mesma conversa.
+const TRANSCREVER_AUDIOS = process.env.TRANSCREVER_AUDIOS !== '0'
+const TRANSCRICAO_CABECALHO = process.env.TRANSCRICAO_CABECALHO || '🤖 *TRANSCRIÇÃO IA* — seu áudio, por escrito:'
+const AUDIO_URL = (process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem').replace('/webhook/mensagem', '/webhook/audio')
+const audiosJaTratados = new Set()
+
+async function transcreverAudio(buffer, mime, usuarioId) {
+    const form = new FormData()
+    form.append('file', new Blob([buffer], { type: mime }), 'audio.ogg')
+    const resp = await fetch(`${AUDIO_URL}?usuario_id=${usuarioId}`, { method: 'POST', body: form })
+    if (!resp.ok) throw new Error(`API respondeu ${resp.status}`)
+    const data = await resp.json()
+    return (data.texto || '').trim()
+}
 let sockGlobal
 let currentSock = null   // socket ativo; sockets antigos sao ignorados (evita reconexao duplicada)
 const AUTH_DIR = 'auth_info_final'
@@ -247,6 +265,29 @@ async function connectToWhatsApp() {
                 const base64 = buffer.toString('base64')
                 const mime   = audioMsg.mimetype || 'audio/ogg; codecs=opus'
                 io.emit('nova_mensagem', { remoteJid, pushName, fromMe, mediaType: 'audio', mediaBase64: `data:${mime};base64,${base64}` })
+
+                // ── Transcrição automática (só áudios RECEBIDOS, só no privado) ──
+                if (TRANSCREVER_AUDIOS && !fromMe && !audiosJaTratados.has(msg.key.id)) {
+                    audiosJaTratados.add(msg.key.id)
+                    if (audiosJaTratados.size > 500) audiosJaTratados.delete(audiosJaTratados.values().next().value)
+                    // roda em segundo plano para não travar o resto do fluxo
+                    ;(async () => {
+                        try {
+                            const usuarioId = parseInt(process.env.USUARIO_ID || '1')
+                            await sock.sendPresenceUpdate('composing', remoteJid)
+                            const texto = await transcreverAudio(buffer, mime.split(';')[0], usuarioId)
+                            await sock.sendPresenceUpdate('paused', remoteJid)
+                            if (!texto) { console.log(`🎙️ Áudio sem fala reconhecida (${remoteJid})`); return }
+                            const resposta = `${TRANSCRICAO_CABECALHO}\n\n${texto}`
+                            await sock.sendMessage(remoteJid, { text: resposta })
+                            io.emit('nova_mensagem', { remoteJid, text: resposta, fromMe: true })
+                            console.log(`🎙️ Transcrição enviada para ${remoteJid} (${texto.length} caracteres)`)
+                        } catch (e) {
+                            // falha silenciosa: nunca manda erro para o cliente
+                            console.error('Erro ao transcrever áudio:', e.message)
+                        }
+                    })()
+                }
             } catch(e) {
                 io.emit('nova_mensagem', { remoteJid, pushName, fromMe, text: '🎵 Áudio (erro ao baixar)' })
             }
