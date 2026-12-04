@@ -1648,6 +1648,58 @@ async def webhook_mensagem(payload: dict, conn=Depends(get_db)):
     return {"ok": True}
 
 # ─────────────────────────────────────────
+#  TRANSCRIÇÃO DE ÁUDIO (Groq Whisper)
+#  Endpoint NOVO e isolado: não altera nenhum fluxo existente.
+#  Chamado pelo Baileys quando chega um áudio; devolve só o texto.
+# ─────────────────────────────────────────
+GROQ_AUDIO_URL    = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_AUDIO_MODELOS = ["whisper-large-v3-turbo", "whisper-large-v3"]
+AUDIO_MAX_BYTES   = 24 * 1024 * 1024   # limite da Groq é 25 MB
+
+@app.post("/webhook/audio")
+async def webhook_audio(usuario_id: int, file: UploadFile = File(...), conn=Depends(get_db)):
+    usuario = db_one(conn, "SELECT * FROM usuarios WHERE id = %s", (usuario_id,))
+    if not usuario:
+        return {"ok": False, "erro": "usuario_nao_encontrado", "texto": ""}
+
+    groq_key = get_groq_key(dict(usuario))
+    if not groq_key:
+        print("🔴 [audio] Sem GROQ_API_KEY configurada")
+        return {"ok": False, "erro": "sem_groq_key", "texto": ""}
+
+    dados = await file.read()
+    if not dados:
+        return {"ok": False, "erro": "audio_vazio", "texto": ""}
+    if len(dados) > AUDIO_MAX_BYTES:
+        print(f"⏭️  [audio] Muito grande ({len(dados)} bytes), ignorado")
+        return {"ok": False, "erro": "audio_muito_grande", "texto": ""}
+
+    nome = file.filename or "audio.ogg"
+    mime = file.content_type or "audio/ogg"
+    headers = {"Authorization": f"Bearer {groq_key}"}
+    ultimo_erro = ""
+
+    async with httpx.AsyncClient(timeout=90) as client:
+        for modelo in GROQ_AUDIO_MODELOS:
+            try:
+                resp = await client.post(
+                    GROQ_AUDIO_URL, headers=headers,
+                    data={"model": modelo, "language": "pt", "temperature": "0", "response_format": "json"},
+                    files={"file": (nome, dados, mime)},
+                )
+                if resp.status_code == 200:
+                    texto = (resp.json().get("text") or "").strip()
+                    print(f"🎙️ [audio] Transcrito com {modelo}: {len(texto)} caracteres")
+                    return {"ok": True, "texto": texto, "modelo": modelo}
+                ultimo_erro = f"{resp.status_code}: {resp.text[:200]}"
+                print(f"🔴 [audio] {modelo} falhou -> {ultimo_erro}")
+            except Exception as e:
+                ultimo_erro = str(e)
+                print(f"🔴 [audio] erro {modelo}: {e}")
+
+    return {"ok": False, "erro": ultimo_erro, "texto": ""}
+
+# ─────────────────────────────────────────
 #  ROOT
 # ─────────────────────────────────────────
 @app.get("/")
