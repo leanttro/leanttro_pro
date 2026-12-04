@@ -1653,7 +1653,12 @@ async def webhook_mensagem(payload: dict, conn=Depends(get_db)):
 #  Chamado pelo Baileys quando chega um áudio; devolve só o texto.
 # ─────────────────────────────────────────
 GROQ_AUDIO_URL    = "https://api.groq.com/openai/v1/audio/transcriptions"
-GROQ_AUDIO_MODELOS = ["whisper-large-v3-turbo", "whisper-large-v3"]
+# large-v3 = mais preciso (padrão); turbo = mais rápido, serve de reserva.
+# Dá para forçar outro com a variável GROQ_AUDIO_MODELO.
+GROQ_AUDIO_MODELOS = [m for m in [os.getenv("GROQ_AUDIO_MODELO", "").strip(), "whisper-large-v3", "whisper-large-v3-turbo"] if m]
+GROQ_AUDIO_MODELOS = list(dict.fromkeys(GROQ_AUDIO_MODELOS))
+# Dica de contexto: ajuda o Whisper com fala informal, gíria e pt-BR. Pode trocar via AUDIO_PROMPT.
+AUDIO_PROMPT = os.getenv("AUDIO_PROMPT", "Conversa informal de WhatsApp em português do Brasil, com gírias e fala rápida: mano, cara, beleza, né, tá, testando.")
 AUDIO_MAX_BYTES   = 24 * 1024 * 1024   # limite da Groq é 25 MB
 
 @app.post("/webhook/audio")
@@ -1684,7 +1689,7 @@ async def webhook_audio(usuario_id: int, file: UploadFile = File(...), conn=Depe
             try:
                 resp = await client.post(
                     GROQ_AUDIO_URL, headers=headers,
-                    data={"model": modelo, "language": "pt", "temperature": "0", "response_format": "json"},
+                    data={"model": modelo, "language": "pt", "temperature": "0", "response_format": "json", "prompt": AUDIO_PROMPT},
                     files={"file": (nome, dados, mime)},
                 )
                 if resp.status_code == 200:
