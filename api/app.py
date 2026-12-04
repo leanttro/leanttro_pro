@@ -1661,6 +1661,47 @@ GROQ_AUDIO_MODELOS = list(dict.fromkeys(GROQ_AUDIO_MODELOS))
 AUDIO_PROMPT = os.getenv("AUDIO_PROMPT", "Conversa informal de WhatsApp em português do Brasil, com gírias e fala rápida: mano, cara, beleza, né, tá, testando.")
 AUDIO_MAX_BYTES   = 24 * 1024 * 1024   # limite da Groq é 25 MB
 
+# Gemini (opcional): se GEMINI_API_KEY existir, ele transcreve primeiro (mais fiel em fala informal)
+# e o Whisper da Groq vira reserva. Sem GEMINI_API_KEY, tudo continua só com a Groq.
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODELOS = list(dict.fromkeys([m for m in [os.getenv("GEMINI_MODEL", "").strip(), "gemini-3.5-flash-lite", "gemini-3-flash-preview"] if m]))
+GEMINI_PROMPT = os.getenv("GEMINI_AUDIO_PROMPT", (
+    "Transcreva fielmente este áudio de WhatsApp, em português do Brasil. "
+    "Escreva exatamente o que a pessoa disse, mantendo gírias e o jeito de falar, com pontuação natural. "
+    "Responda SOMENTE com a transcrição, sem comentários, sem aspas e sem explicar nada. "
+    "Se não houver fala compreensível, responda exatamente: [SEM_FALA]"))
+
+async def _transcrever_gemini(client, dados: bytes, mime: str):
+    """Retorna o texto ('' se sem fala) ou None se falhou (aí cai para a Groq)."""
+    import base64
+    mime = (mime or "audio/ogg").split(";")[0].strip() or "audio/ogg"
+    corpo = {
+        "contents": [{"parts": [
+            {"text": GEMINI_PROMPT},
+            {"inlineData": {"mimeType": mime, "data": base64.b64encode(dados).decode()}},
+        ]}],
+        "generationConfig": {"temperature": 0},
+    }
+    for modelo in GEMINI_MODELOS:
+        try:
+            resp = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json=corpo,
+            )
+            if resp.status_code != 200:
+                print(f"🔴 [audio] Gemini {modelo} -> {resp.status_code}: {resp.text[:200]}")
+                continue
+            partes = (((resp.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+            texto = "".join(p.get("text", "") for p in partes if not p.get("thought")).strip()
+            if texto.upper().startswith("[SEM_FALA]"):
+                texto = ""
+            print(f"🎙️ [audio] Transcrito com Gemini {modelo}: {len(texto)} caracteres")
+            return texto
+        except Exception as e:
+            print(f"🔴 [audio] erro Gemini {modelo}: {e}")
+    return None
+
 @app.post("/webhook/audio")
 async def webhook_audio(usuario_id: int, file: UploadFile = File(...), conn=Depends(get_db)):
     usuario = db_one(conn, "SELECT * FROM usuarios WHERE id = %s", (usuario_id,))
@@ -1668,9 +1709,9 @@ async def webhook_audio(usuario_id: int, file: UploadFile = File(...), conn=Depe
         return {"ok": False, "erro": "usuario_nao_encontrado", "texto": ""}
 
     groq_key = get_groq_key(dict(usuario))
-    if not groq_key:
-        print("🔴 [audio] Sem GROQ_API_KEY configurada")
-        return {"ok": False, "erro": "sem_groq_key", "texto": ""}
+    if not groq_key and not GEMINI_API_KEY:
+        print("🔴 [audio] Sem GROQ_API_KEY nem GEMINI_API_KEY configuradas")
+        return {"ok": False, "erro": "sem_chave", "texto": ""}
 
     dados = await file.read()
     if not dados:
@@ -1681,28 +1722,36 @@ async def webhook_audio(usuario_id: int, file: UploadFile = File(...), conn=Depe
 
     nome = file.filename or "audio.ogg"
     mime = file.content_type or "audio/ogg"
-    headers = {"Authorization": f"Bearer {groq_key}"}
     ultimo_erro = ""
 
     async with httpx.AsyncClient(timeout=90) as client:
-        for modelo in GROQ_AUDIO_MODELOS:
-            try:
-                resp = await client.post(
-                    GROQ_AUDIO_URL, headers=headers,
-                    data={"model": modelo, "language": "pt", "temperature": "0", "response_format": "json", "prompt": AUDIO_PROMPT},
-                    files={"file": (nome, dados, mime)},
-                )
-                if resp.status_code == 200:
-                    texto = (resp.json().get("text") or "").strip()
-                    print(f"🎙️ [audio] Transcrito com {modelo}: {len(texto)} caracteres")
-                    return {"ok": True, "texto": texto, "modelo": modelo}
-                ultimo_erro = f"{resp.status_code}: {resp.text[:200]}"
-                print(f"🔴 [audio] {modelo} falhou -> {ultimo_erro}")
-            except Exception as e:
-                ultimo_erro = str(e)
-                print(f"🔴 [audio] erro {modelo}: {e}")
+        # 1) Gemini (se configurado)
+        if GEMINI_API_KEY:
+            texto = await _transcrever_gemini(client, dados, mime)
+            if texto is not None:
+                return {"ok": True, "texto": texto, "modelo": "gemini"}
 
-    return {"ok": False, "erro": ultimo_erro, "texto": ""}
+        # 2) Whisper (Groq): principal sem Gemini, reserva com Gemini
+        if groq_key:
+            headers = {"Authorization": f"Bearer {groq_key}"}
+            for modelo in GROQ_AUDIO_MODELOS:
+                try:
+                    resp = await client.post(
+                        GROQ_AUDIO_URL, headers=headers,
+                        data={"model": modelo, "language": "pt", "temperature": "0", "response_format": "json", "prompt": AUDIO_PROMPT},
+                        files={"file": (nome, dados, mime)},
+                    )
+                    if resp.status_code == 200:
+                        texto = (resp.json().get("text") or "").strip()
+                        print(f"🎙️ [audio] Transcrito com {modelo}: {len(texto)} caracteres")
+                        return {"ok": True, "texto": texto, "modelo": modelo}
+                    ultimo_erro = f"{resp.status_code}: {resp.text[:200]}"
+                    print(f"🔴 [audio] {modelo} falhou -> {ultimo_erro}")
+                except Exception as e:
+                    ultimo_erro = str(e)
+                    print(f"🔴 [audio] erro {modelo}: {e}")
+
+    return {"ok": False, "erro": ultimo_erro or "falha_na_transcricao", "texto": ""}
 
 # ─────────────────────────────────────────
 #  ROOT
