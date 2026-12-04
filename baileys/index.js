@@ -11,6 +11,7 @@ import { Server } from 'socket.io'
 import { createClient } from 'redis'
 import fs from 'fs'
 import path from 'path'
+import os from 'os'
 
 // ── Silencia logs do libsignal que imprimem material de sessão (chaves) ──
 const _ruido = /^(Closing session|Opening session|Removing old closed session|Closing open session|Migrating session|Session already (closed|open))/i
@@ -40,6 +41,112 @@ const httpServer = createServer(app)
 const io = new Server(httpServer, { 
     cors: { origin: '*', methods: ["GET", "POST"] } 
 })
+
+
+// =====================================================================
+// AUTOCURA DE SESSÃO (Bad MAC / "No matching sessions")
+// Quando as sessões Signal ficam corrompidas, o bot recebe o áudio mas não
+// consegue decifrar. Aqui detectamos isso sozinhos, apagamos SÓ as sessões
+// criptográficas (mantém creds.json = continua logado, sem novo QR) e
+// recriamos o socket.
+// =====================================================================
+const AUTOCURA = process.env.AUTOCURA !== '0'
+const AUTOCURA_LIMITE = parseInt(process.env.AUTOCURA_LIMITE || '6')          // nº de falhas...
+const AUTOCURA_JANELA_MS = 3 * 60 * 1000                                       // ...dentro de 3 min
+const AUTOCURA_COOLDOWN_MS = 5 * 60 * 1000                                     // intervalo mínimo entre curas
+let falhasDecrypt = []
+let curasFeitas = []
+let ultimaCura = 0
+let problemaSessao = false
+
+function registrarFalhaDecrypt(origem) {
+    if (!AUTOCURA) return
+    const agora = Date.now()
+    falhasDecrypt = falhasDecrypt.filter(t => agora - t < AUTOCURA_JANELA_MS)
+    falhasDecrypt.push(agora)
+    if (falhasDecrypt.length >= AUTOCURA_LIMITE && agora - ultimaCura > AUTOCURA_COOLDOWN_MS) {
+        console.log(`🩹 AUTOCURA: ${falhasDecrypt.length} falhas de descriptografia em 3 min (${origem}). Limpando sessões Signal...`)
+        autoCurar()
+    }
+}
+
+function autoCurar() {
+    const agora = Date.now()
+    ultimaCura = agora
+    falhasDecrypt = []
+    curasFeitas = curasFeitas.filter(t => agora - t < 30 * 60 * 1000)
+    curasFeitas.push(agora)
+    if (curasFeitas.length >= 3) {
+        problemaSessao = true
+        console.error('🚨 AUTOCURA já rodou 3x em 30 min e o erro continua. Faça POST /logout e escaneie o QR de novo (e confira se há DUAS instâncias do bot rodando).')
+    }
+    limparSessoesCripto()
+    reiniciarSocket('autocura')
+}
+
+// Logger do Baileys: imprime normal, mas conta "failed to decrypt message"
+const logStream = {
+    write(line) {
+        try {
+            const o = JSON.parse(line)
+            if (o && o.msg === 'failed to decrypt message') registrarFalhaDecrypt('baileys')
+        } catch (e) {}
+        process.stdout.write(line)
+    }
+}
+const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' }, logStream)
+
+// O libsignal imprime "Bad MAC" direto no console.error — conta também (máx. 1 por segundo)
+let _ultimoBadMac = 0
+const _consoleError = console.error.bind(console)
+console.error = (...args) => {
+    try {
+        if (typeof args[0] === 'string' && args[0].includes('Bad MAC') && Date.now() - _ultimoBadMac > 1000) {
+            _ultimoBadMac = Date.now()
+            registrarFalhaDecrypt('libsignal')
+        }
+    } catch (e) {}
+    _consoleError(...args)
+}
+
+// Nunca deixa o processo cair por erro solto
+process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e?.message || e))
+process.on('uncaughtException', (e) => console.error('uncaughtException:', e?.message || e))
+
+// ── Trava de instância: evita 2 containers usando a MESMA sessão (causa clássica de Bad MAC) ──
+const HOST = process.env.HOSTNAME || os.hostname()
+const LOCK_FILE = () => path.join(AUTH_DIR, '.instance.lock')
+let lockTimer = null
+function lerLock() {
+    try { return JSON.parse(fs.readFileSync(LOCK_FILE(), 'utf8')) } catch (e) { return null }
+}
+function escreverLock() {
+    try { fs.writeFileSync(LOCK_FILE(), JSON.stringify({ host: HOST, ts: Date.now() })) } catch (e) {}
+}
+async function aguardarLock() {
+    const limite = Date.now() + 90000
+    while (Date.now() < limite) {
+        const l = lerLock()
+        if (!l || l.host === HOST || Date.now() - l.ts > 15000) break
+        console.log(`🔒 Outra instância (${l.host}) está usando a sessão. Aguardando ela encerrar...`)
+        await new Promise(r => setTimeout(r, 3000))
+    }
+    escreverLock()
+    if (!lockTimer) lockTimer = setInterval(escreverLock, 5000)
+}
+function liberarLock() {
+    try { if (lockTimer) clearInterval(lockTimer) } catch (e) {}
+    try { const l = lerLock(); if (l && l.host === HOST) fs.rmSync(LOCK_FILE(), { force: true }) } catch (e) {}
+}
+async function desligar() {
+    console.log('Encerrando com segurança...')
+    try { currentSock?.end(undefined) } catch (e) {}
+    await new Promise(r => setTimeout(r, 800))   // dá tempo de salvar creds
+    liberarLock()
+    process.exit(0)
+}
+process.on('SIGTERM', desligar)
+process.on('SIGINT', desligar)
 
 // ── REDIS ──────────────────────────────────────────────────────────
 const redisClient = createClient({ url: process.env.REDIS_URL || 'redis://redis:6379' })
@@ -79,9 +186,42 @@ const AUTH_DIR = 'auth_info_final'
 function limparSessao() {
     try {
         for (const f of fs.readdirSync(AUTH_DIR)) {
+            if (f === '.instance.lock') continue
             fs.rmSync(path.join(AUTH_DIR, f), { recursive: true, force: true })
         }
     } catch (e) { console.error('Erro ao limpar sessao:', e.message) }
+}
+
+// Apaga SÓ as sessões Signal (session-*, sender-key-*). Mantém creds.json e pre-keys:
+// o número continua conectado, sem precisar escanear QR de novo.
+function limparSessoesCripto() {
+    let n = 0
+    try {
+        for (const f of fs.readdirSync(AUTH_DIR)) {
+            if (/^(session-|sender-key-|sender-key-memory-)/.test(f)) {
+                fs.rmSync(path.join(AUTH_DIR, f), { force: true }); n++
+            }
+        }
+        console.log(`🧹 ${n} arquivo(s) de sessão Signal removidos (creds mantido).`)
+    } catch (e) { console.error('Erro ao limpar sessões cripto:', e.message) }
+    return n
+}
+
+// ── Reconexão controlada (sem sockets duplicados, com backoff) ──
+let conectando = false
+let timerReconexao = null
+let tentativas = 0
+function agendarReconexao(ms) {
+    if (timerReconexao) return
+    timerReconexao = setTimeout(() => { timerReconexao = null; connectToWhatsApp() }, ms)
+}
+function reiniciarSocket(motivo) {
+    console.log(`♻️ Reiniciando socket (${motivo})...`)
+    const antigo = currentSock
+    currentSock = null
+    sockGlobal = null
+    try { antigo?.end(undefined) } catch (e) {}
+    agendarReconexao(1500)
 }
 let lastQR = null   // ← guarda o último QR gerado
 const lidMap = {}   // mapa LID → JID real (ex: "123...@lid" → "5511...@s.whatsapp.net")
@@ -116,19 +256,47 @@ app.get('/qrcode', async (req, res) => {
 })
 
 async function connectToWhatsApp() {
-    const { version, isLatest } = await fetchLatestBaileysVersion()
-    console.log(`Versão do WhatsApp Web: v${version.join('.')}`)
+    if (conectando) return
+    conectando = true
+    try {
+        await _conectar()
+    } catch (e) {
+        console.error('Falha ao conectar, tentando de novo em 10s:', e?.message || e)
+        agendarReconexao(10000)
+    } finally {
+        conectando = false
+    }
+}
+
+async function _conectar() {
+    // mata socket antigo que tenha sobrado
+    if (currentSock) { try { currentSock.end(undefined) } catch (e) {} currentSock = null }
+
+    await aguardarLock()
+
+    let version
+    try {
+        const r = await fetchLatestBaileysVersion()
+        version = r.version
+        console.log(`Versão do WhatsApp Web: v${version.join('.')}`)
+    } catch (e) {
+        console.error('Não foi possível buscar a versão do WhatsApp Web; usando a padrão do Baileys:', e.message)
+    }
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
     
     const sock = makeWASocket({
-        version,
+        ...(version ? { version } : {}),
         auth: state,
-        logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' }),   // warn mostra erros de decriptação/sessão
+        logger: baileysLogger,   // conta falhas de descriptografia p/ a autocura
         printQRInTerminal: false,
         browser: ["Ubuntu", "Chrome", "122.0.0"],   // ← versão corrigida
         generateHighQualityLinkPreview: true,
         syncFullHistory: false,
+        markOnlineOnConnect: false,        // não "rouba" as notificações do celular
+        keepAliveIntervalMs: 25000,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,      // evita "Timed Out" nas init queries
         // Sem isto, o reenvio (retry) pedido pelo destinatário falha e a mensagem
         // fica como "Aguardando mensagem" no celular dele e no seu.
         getMessage: async (key) => msgStore.get(key.id)?.message || undefined,
@@ -167,20 +335,29 @@ async function connectToWhatsApp() {
             sockGlobal = null
             limparQRnoRedis()
             const codigo = (lastDisconnect?.error instanceof Boom) ? lastDisconnect.error.output?.statusCode : undefined
+            console.log(`Conexão fechada (código ${codigo ?? 'desconhecido'}).`)
             if (codigo === DisconnectReason.loggedOut) {
                 console.log('Sessao encerrada pelo celular. Limpando sessao e gerando novo QR...')
                 limparSessao()
-                setTimeout(connectToWhatsApp, 1000)
+                tentativas = 0
+                agendarReconexao(1000)
                 return
             }
-            const shouldReconnect = (lastDisconnect?.error instanceof Boom)
-                ? lastDisconnect.error.output?.statusCode !== DisconnectReason.loggedOut
-                : true
-            console.log('Conexão fechada. Tentando reconectar:', shouldReconnect)
-            if (shouldReconnect) connectToWhatsApp()
+            if (codigo === DisconnectReason.badSession) {
+                console.log('Sessão inválida (badSession). Limpando sessões Signal...')
+                limparSessoesCripto()
+            }
+            let espera = Math.min(30000, 2000 * Math.pow(2, tentativas++))
+            if (codigo === DisconnectReason.connectionReplaced) {
+                console.log('⚠️ Conexão substituída: OUTRA instância/dispositivo está usando esta sessão. Aguardando 30s.')
+                espera = 30000
+            }
+            console.log(`Reconectando em ${Math.round(espera / 1000)}s...`)
+            agendarReconexao(espera)
         } else if (connection === 'open') {
             lastQR = null
             limparQRnoRedis()
+            tentativas = 0
             console.log('✅ WHATSAPP CONECTADO - AGUARDANDO COMANDOS')
             sockGlobal = sock
             io.emit('wpp_conectado', { status: true })
@@ -220,7 +397,19 @@ async function connectToWhatsApp() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return
-        const msg = messages[0]
+        if (sock !== currentSock) return
+        for (const m of messages) {
+            try { await processarMensagem(m) } catch (e) { console.error('Erro ao processar mensagem:', e?.message || e) }
+        }
+    })
+
+    async function processarMensagem(msg) {
+        if (!msg?.key?.remoteJid) return
+        if (!msg.message) {
+            // mensagem que não foi descriptografada (Bad MAC etc.): o log já conta p/ a autocura
+            console.log(`⚠️ Mensagem sem conteúdo (falha ao descriptografar) id=${msg.key.id} de ${msg.key.remoteJid}`)
+            return
+        }
 
         const remoteJid = msg.key.remoteJid
 
@@ -355,7 +544,7 @@ async function connectToWhatsApp() {
                 }
             }
         }
-    })
+    }
 }
 
 io.on('connection', (socket) => {
@@ -423,10 +612,34 @@ app.post('/logout', async (req, res) => {
 
 app.get('/status', (req, res) => {
     if (sockGlobal && sockGlobal.user) {
-        res.json({ connected: true, number: sockGlobal.user.id.split(':')[0] })
+        res.json({ connected: true, number: sockGlobal.user.id.split(':')[0], problemaSessao })
     } else {
-        res.json({ connected: false, number: "", qrPending: !!lastQR })
+        res.json({ connected: false, number: "", qrPending: !!lastQR, problemaSessao })
     }
+})
+
+// Diagnóstico da criptografia
+app.get('/diagnostico', (req, res) => {
+    let arquivos = []
+    try { arquivos = fs.readdirSync(AUTH_DIR) } catch (e) {}
+    res.json({
+        host: HOST,
+        conectado: !!(sockGlobal && sockGlobal.user),
+        falhasRecentes: falhasDecrypt.length,
+        curasUltimos30min: curasFeitas.length,
+        problemaSessao,
+        sessoesSignal: arquivos.filter(f => /^(session-|sender-key-)/.test(f)).length,
+        lock: lerLock()
+    })
+})
+
+// Limpa as sessões Signal à mão (mantém o login) e reinicia o socket
+app.post('/reset-sessoes', (req, res) => {
+    const n = limparSessoesCripto()
+    problemaSessao = false
+    curasFeitas = []
+    reiniciarSocket('reset manual')
+    res.json({ ok: true, removidos: n })
 })
 
 app.post('/disparar', async (req, res) => {
