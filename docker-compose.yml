@@ -12,6 +12,10 @@ services:
       # Nome interno da Application do Prospector + porta da API (ex.: http://prospector-abc123:8000/webhook/mensagem)
       API_WEBHOOK_URL: ${API_WEBHOOK_URL:?Defina API_WEBHOOK_URL (http://APP_NAME:8000/webhook/mensagem)}
       USUARIO_ID: ${USUARIO_ID:-1}
+      # Roteamento exclusivo do número autorizado para o Charlie
+      CHARLIE_WEBHOOK_URL: ${CHARLIE_WEBHOOK_URL:?Defina CHARLIE_WEBHOOK_URL (http://APP_NAME:8000/charlie/webhook/mensagem)}
+      CHARLIE_WEBHOOK_TOKEN: ${CHARLIE_WEBHOOK_TOKEN:?Defina CHARLIE_WEBHOOK_TOKEN com o mesmo token configurado na API}
+      CHARLIE_ALLOWED_NUMBERS: ${CHARLIE_ALLOWED_NUMBERS:?Defina CHARLIE_ALLOWED_NUMBERS com o número autorizado}
     expose:
       - "3000"
     volumes:
