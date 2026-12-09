@@ -160,6 +160,12 @@ def init_learning_db() -> None:
           updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(jid, skill),
           FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS learning_lessons (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, jid TEXT NOT NULL, topic TEXT NOT NULL,
+          lesson_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'sent',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
+        );
         """); conn.commit()
     finally: conn.close()
 
@@ -653,6 +659,127 @@ async def charlie_get_settings() -> dict[str, Any]:
         return dict(row) if row else {}
     finally:
         conn.close()
+
+
+
+@router.get("/charlie/api/learning")
+async def charlie_learning_dashboard() -> dict[str, Any]:
+    """Dados pedagógicos para o painel; não expõe conteúdo integral das conversas."""
+    init_charlie_db()
+    conn = get_charlie_db()
+    try:
+        profiles = conn.execute("""
+            SELECT p.jid, p.student_name, p.english_level, p.level_confidence,
+                   p.profile_status, p.strengths_json, p.focus_areas_json,
+                   p.skill_levels_json, p.last_assessment_at, p.updated_at,
+                   (SELECT COUNT(*) FROM learning_assessments a WHERE a.jid=p.jid AND a.status='completed') AS assessment_count,
+                   (SELECT MAX(completed_at) FROM learning_assessments a WHERE a.jid=p.jid AND a.status='completed') AS last_assessment
+            FROM learning_profiles p ORDER BY p.updated_at DESC
+        """).fetchall()
+        assessments = conn.execute("""
+            SELECT id, jid, assessment_type, status, created_at, completed_at, result_json
+            FROM learning_assessments ORDER BY id DESC LIMIT 30
+        """).fetchall()
+        students = []
+        for row in profiles:
+            d = dict(row)
+            d["phone"] = d.pop("jid")
+            for key in ("strengths_json", "focus_areas_json", "skill_levels_json"):
+                try: d[key.replace("_json","")] = json.loads(d.pop(key) or ("{}" if key=="skill_levels_json" else "[]"))
+                except Exception: d[key.replace("_json","")] = {} if key=="skill_levels_json" else []
+            students.append(d)
+        history = []
+        for row in assessments:
+            d = dict(row)
+            try: d["result"] = json.loads(d.pop("result_json") or "{}")
+            except Exception: d["result"] = {}
+            history.append(d)
+        return {
+            "students": students,
+            "assessments": history,
+            "summary": {
+                "students": len(students),
+                "assessments": sum(1 for a in history if a["status"] == "completed"),
+                "in_progress": sum(1 for a in history if a["status"] == "in_progress"),
+                "levels": {level: sum(1 for p in students if p["english_level"] == level)
+                           for level in ("A1","A2","B1","B2","C1","C2")}
+            }
+        }
+    finally:
+        conn.close()
+
+
+@router.get("/charlie/api/student/{phone}")
+async def charlie_student_detail(phone: str) -> dict[str, Any]:
+    """Histórico e plano pedagógico de um aluno específico."""
+    init_charlie_db()
+    digits = re.sub(r"\D", "", phone)
+    jid = digits + "@s.whatsapp.net"
+    conn = get_charlie_db()
+    try:
+        profile = conn.execute("SELECT * FROM learning_profiles WHERE jid=?", (jid,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Aluno não encontrado.")
+        p = dict(profile)
+        for key in ("strengths_json", "focus_areas_json", "skill_levels_json"):
+            try: p[key.replace("_json","")] = json.loads(p.pop(key) or ("{}" if key=="skill_levels_json" else "[]"))
+            except Exception: p[key.replace("_json","")] = {} if key=="skill_levels_json" else []
+        rows = conn.execute("SELECT id, assessment_type, status, answers_json, result_json, created_at, completed_at FROM learning_assessments WHERE jid=? ORDER BY id DESC", (jid,)).fetchall()
+        history=[]
+        for row in rows:
+            d=dict(row)
+            for key in ("answers_json","result_json"):
+                try: d[key.replace("_json","")] = json.loads(d.pop(key) or ("[]" if key=="answers_json" else "{}"))
+                except Exception: d[key.replace("_json","")] = [] if key=="answers_json" else {}
+            history.append(d)
+        lesson_rows = conn.execute("SELECT id, topic, lesson_text, status, created_at FROM learning_lessons WHERE jid=? ORDER BY id DESC LIMIT 30", (jid,)).fetchall()
+        lessons = [dict(x) for x in lesson_rows]
+        return {"profile":p,"assessments":history,"lessons":lessons}
+    finally:
+        conn.close()
+
+
+@router.post("/charlie/api/student/{phone}/lesson")
+async def charlie_start_personal_lesson(phone: str) -> dict[str, Any]:
+    """Gera e envia uma primeira aula baseada nas prioridades do aluno."""
+    digits = re.sub(r"\D", "", phone)
+    jid = digits + "@s.whatsapp.net"
+    profile = get_profile(jid)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Aluno sem perfil pedagógico.")
+    if not CHARLIE_GROQ_API_KEY:
+        raise HTTPException(status_code=503, detail="Groq não configurada.")
+    context = get_learning_context(jid)
+    prompt = (
+        "Crie a próxima microaula personalizada de inglês para este aluno. "
+        "Use o nível e as prioridades do perfil. Estruture em português brasileiro: "
+        "1) objetivo curto; 2) explicação simples; 3) três exemplos em inglês com tradução; "
+        "4) um único exercício para o aluno responder. Não repita nivelamento. "
+        "Seja adequado ao nível e mantenha a mensagem compacta para WhatsApp."
+    )
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            response = await client.post(CHARLIE_GROQ_API_URL,
+                headers={"Authorization":f"Bearer {CHARLIE_GROQ_API_KEY}","Content-Type":"application/json"},
+                json={"model":CHARLIE_GROQ_MODEL,"messages":[
+                    {"role":"system","content":"Você é Charlie, professor particular de inglês. Gere aulas práticas, corretas e acolhedoras."},
+                    {"role":"user","content":context+"\n\n"+prompt}],
+                    "temperature":0.35,"max_tokens":900})
+        response.raise_for_status()
+        lesson = response.json()["choices"][0]["message"]["content"].strip()
+        topic = str((profile.get("focus_areas") or ["Prática personalizada"])[0])[:180]
+        conn = get_charlie_db()
+        try:
+            conn.execute("INSERT INTO learning_lessons(jid, topic, lesson_text, status) VALUES(?,?,?,'sent')", (jid, topic, lesson[:12000]))
+            conn.commit()
+        finally:
+            conn.close()
+        await send_via_baileys(jid, lesson)
+        save_assistant_message(jid, lesson)
+        register_event("lesson_started", f"Aula personalizada enviada para final {digits[-4:]}")
+        return {"ok":True,"sent":True,"lesson":lesson}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Não foi possível iniciar a aula: {str(exc)[:300]}")
 
 
 @router.post("/charlie/webhook/mensagem")
