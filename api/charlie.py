@@ -1145,7 +1145,8 @@ async def charlie_webhook_message(
         if is_group:
             register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
             return {"ok": True, "replied": True, "student": student_jid, "group": group_jid}
-        register_event("private_lesson_replied", f"Aula privada | aluno final {re.sub(r'\D', '', student_jid) [-4:]}")
+        student_digits = re.sub(r"\D", "", student_jid)
+        register_event("private_lesson_replied", f"Aula privada | aluno final {student_digits[-4:]}")
         return {"ok": True, "replied": True, "student": student_jid, "private": True}
     except Exception as exc:
         register_event("message_error", str(exc))
