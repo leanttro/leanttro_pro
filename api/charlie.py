@@ -37,7 +37,30 @@ CHARLIE_GROQ_API_URL = os.getenv(
 CHARLIE_ENABLED = os.getenv("CHARLIE_ENABLED", "0").strip() == "1"
 CHARLIE_WEBHOOK_TOKEN = os.getenv("CHARLIE_WEBHOOK_TOKEN", "").strip()
 CHARLIE_PANEL_TOKEN = os.getenv("CHARLIE_PANEL_TOKEN", "").strip()
-CHARLIE_GROUP_TRIGGER = os.getenv("CHARLIE_GROUP_TRIGGER", "!charlie").strip().lower()
+CHARLIE_GROUP_TRIGGER = os.getenv("CHARLIE_GROUP_TRIGGER", "!hellocharlie").strip().lower()
+CHARLIE_HELLO_TRIGGER = "!hellocharlie"
+
+CHARLIE_WELCOME_MESSAGE = """Olá! Eu sou o Charlie, seu assistente de inglês. 🇬🇧
+
+Estou aqui para ajudar você a aprender e praticar inglês pelo WhatsApp, no seu ritmo. Pode conversar comigo em português ou em inglês.
+
+O que posso fazer:
+• Conversar em inglês e explicar em português.
+• Corrigir suas frases e explicar como melhorá-las.
+• Ensinar vocabulário, gramática e expressões do dia a dia.
+• Ajudar com escrita, leitura e conversação.
+• Criar exercícios e pequenas aulas personalizadas.
+• Fazer um nivelamento para estimar seu nível e adaptar os estudos.
+
+Como me chamar:
+• Envie !hellocharlie para começar uma conversa comigo.
+• Envie !hellocharlie nivelamento para iniciar o teste de nível.
+• Envie !hellocharlie seguido de uma dúvida ou assunto para praticar.
+• Nos grupos, use o mesmo comando antes da mensagem para falar diretamente comigo.
+
+Não precisa começar pelo nivelamento. Podemos simplesmente conversar e praticar. 😊
+
+Para começar: o que você gostaria de aprender ou praticar em inglês?"""
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "painel_charlie.html"
 
 
@@ -816,12 +839,18 @@ AULA ATIVA (fonte de verdade):
     return reply, completed
 
 
-async def send_via_baileys(jid: str, message: str) -> None:
-    """Usa o endpoint já existente no index.js: POST /ia-responder."""
+async def send_via_baileys(
+    jid: str, message: str, quoted_message_id: str | None = None
+) -> None:
+    """Envia a resposta pelo Baileys citando a mensagem que a originou."""
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.post(
             f"{CHARLIE_BAILEYS_URL}/ia-responder",
-            json={"number": jid, "message": message},
+            json={
+                "number": jid,
+                "message": message,
+                "quotedMessageId": quoted_message_id,
+            },
         )
     if response.status_code >= 400:
         raise RuntimeError(
@@ -1080,12 +1109,27 @@ async def charlie_webhook_message(
         return {"ok": True, "ignored": "student_not_resolved"}
 
     push_name = str(payload.get("pushName") or "")[:100]
-    trigger = CHARLIE_GROUP_TRIGGER or "!charlie"
-    lowered = raw_text.lower()
-    triggered = is_group and lowered.startswith(trigger)
-    text = raw_text[len(trigger):].strip(" :,-\n\t") if triggered else raw_text
-    if not text:
-        text = "Quero começar a aprender inglês."
+    lowered = raw_text.lower().strip()
+
+    # !hellocharlie é o comando oficial e funciona tanto no privado quanto
+    # em grupos. O gatilho antigo continua aceito em grupos por compatibilidade.
+    hello_called = (
+        lowered == CHARLIE_HELLO_TRIGGER
+        or lowered.startswith(CHARLIE_HELLO_TRIGGER + " ")
+    )
+    legacy_trigger = CHARLIE_GROUP_TRIGGER or CHARLIE_HELLO_TRIGGER
+    legacy_called = (
+        is_group
+        and legacy_trigger != CHARLIE_HELLO_TRIGGER
+        and lowered.startswith(legacy_trigger)
+    )
+    triggered = hello_called or legacy_called
+    used_trigger = (
+        CHARLIE_HELLO_TRIGGER if hello_called
+        else legacy_trigger if legacy_called
+        else ""
+    )
+    text = raw_text[len(used_trigger):].strip(" :,-\\n\\t") if used_trigger else raw_text
 
     active_assessment = has_active_assessment(student_jid)
     active_lesson = (not is_group) and has_active_lesson(student_jid)
@@ -1104,13 +1148,19 @@ async def charlie_webhook_message(
     message_id = str(payload.get("messageId") or "").strip() or None
     init_charlie_db()
     ensure_profile(student_jid, push_name)
-    if not save_user_message(student_jid, text[:6000], message_id):
+    if not save_user_message(student_jid, (text or raw_text)[:6000], message_id):
         return {"ok": True, "ignored": "duplicate"}
 
     try:
-        if is_cancel_diagnostic_request(text):
+        if hello_called and not text:
+            reply = CHARLIE_WELCOME_MESSAGE
+        elif hello_called and text.lower().strip() in {
+            "nivelamento", "nivelar", "teste", "teste de nível", "teste de nivel"
+        }:
+            reply = start_diagnostic(student_jid, push_name)
+        elif is_cancel_diagnostic_request(text):
             cancelled = cancel_diagnostic(student_jid)
-            reply = ("Nivelamento pausado. Quando quiser continuar, é só me chamar com !charlie. 😊"
+            reply = ("Nivelamento pausado. Quando quiser continuar, é só me chamar com !hellocharlie. 😊"
                      if cancelled else "Não há um nivelamento ativo no momento.")
         elif is_start_diagnostic_request(text):
             reply = start_diagnostic(student_jid, push_name)
@@ -1140,7 +1190,11 @@ async def charlie_webhook_message(
         else:
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
 
-        await send_via_baileys(destination_jid, reply if not is_group else f"{push_name + ', ' if push_name else ''}{reply}")
+        await send_via_baileys(
+            destination_jid,
+            reply if not is_group else f"{push_name + ', ' if push_name else ''}{reply}",
+            quoted_message_id=message_id,
+        )
         save_assistant_message(student_jid, reply)
         if is_group:
             register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
