@@ -41,11 +41,28 @@ app.use(express.json({ limit: '50mb' }))
 // o fluxo do Baileys/Prospector permanece exatamente como antes.
 const CHARLIE_WEBHOOK_URL = (process.env.CHARLIE_WEBHOOK_URL || '').trim()
 const CHARLIE_WEBHOOK_TOKEN = (process.env.CHARLIE_WEBHOOK_TOKEN || '').trim()
+
+// Aceita números separados por vírgula, ponto e vírgula ou espaço.
+// Normaliza DDI 55 opcional para evitar diferença entre 5511... e 11...
+function normalizeCharlieNumber(value) {
+    let digits = String(value || '').replace(/\\D/g, '')
+    if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
+        digits = digits.slice(2)
+    }
+    return digits
+}
+
 const CHARLIE_ALLOWED_NUMBERS = new Set(
     (process.env.CHARLIE_ALLOWED_NUMBERS || '')
-        .split(',')
-        .map(value => value.replace(/\D/g, ''))
+        .split(/[,;\\s]+/)
+        .map(normalizeCharlieNumber)
         .filter(Boolean)
+)
+
+console.log(
+    `🧭 Charlie routing carregado | autorizados=${CHARLIE_ALLOWED_NUMBERS.size}` +
+    ` | URL=${CHARLIE_WEBHOOK_URL ? 'OK' : 'AUSENTE'}` +
+    ` | TOKEN=${CHARLIE_WEBHOOK_TOKEN ? 'OK' : 'AUSENTE'}`
 )
 
 function isCharlieNumber(remoteJid, phoneJid) {
@@ -53,9 +70,19 @@ function isCharlieNumber(remoteJid, phoneJid) {
     const candidate = (phoneJid && phoneJid.endsWith('@s.whatsapp.net'))
         ? phoneJid
         : (remoteJid && remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : '')
-    if (!candidate) return false
-    const digits = candidate.split('@')[0].replace(/\D/g, '')
-    return CHARLIE_ALLOWED_NUMBERS.has(digits)
+    if (!candidate) {
+        console.log('🧭 Charlie routing: sem número privado resolvido; Prospector mantido.')
+        return false
+    }
+
+    const digits = normalizeCharlieNumber(candidate.split('@')[0])
+    const autorizado = CHARLIE_ALLOWED_NUMBERS.has(digits)
+    console.log(
+        `🧭 Charlie routing | final=${digits.slice(-4).padStart(4, '*')}` +
+        ` | autorizado=${autorizado ? 'SIM' : 'NÃO'}` +
+        ` | lista=${CHARLIE_ALLOWED_NUMBERS.size}`
+    )
+    return autorizado
 }
 
 
@@ -577,7 +604,7 @@ async function _conectar() {
                             headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
                         })
                         encaminhadaCharlie = true
-                        console.log(`📚 Mensagem encaminhada exclusivamente ao Charlie | ${phoneJid || remoteJid}`)
+                        console.log(`📚 Mensagem encaminhada exclusivamente ao Charlie | ${phoneJid || remoteJid} | destino=${CHARLIE_WEBHOOK_URL}`)
                     }
                 } else {
                     // Todos os demais números mantêm o fluxo original do Prospector.
