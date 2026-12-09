@@ -41,6 +41,22 @@ app.use(express.json({ limit: '50mb' }))
 // o fluxo do Baileys/Prospector permanece exatamente como antes.
 const CHARLIE_WEBHOOK_URL = (process.env.CHARLIE_WEBHOOK_URL || '').trim()
 const CHARLIE_WEBHOOK_TOKEN = (process.env.CHARLIE_WEBHOOK_TOKEN || '').trim()
+const CHARLIE_ALLOWED_NUMBERS = new Set(
+    (process.env.CHARLIE_ALLOWED_NUMBERS || '')
+        .split(',')
+        .map(value => value.replace(/\D/g, ''))
+        .filter(Boolean)
+)
+
+function isCharlieNumber(remoteJid, phoneJid) {
+    // Somente conversas privadas. Grupos e canais continuam fora do Charlie.
+    const candidate = (phoneJid && phoneJid.endsWith('@s.whatsapp.net'))
+        ? phoneJid
+        : (remoteJid && remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : '')
+    if (!candidate) return false
+    const digits = candidate.split('@')[0].replace(/\D/g, '')
+    return CHARLIE_ALLOWED_NUMBERS.has(digits)
+}
 
 
 const httpServer = createServer(app)
@@ -521,14 +537,13 @@ async function _conectar() {
         }
 
         if (!fromMe && text) {
-            // ── Envia para a IA do Prospector ──────────────────────────────────
+            // ── Roteamento exclusivo: Charlie OU Prospector ───────────────────
             const usuarioId = parseInt(process.env.USUARIO_ID || '1')
-            // phoneJid fica FORA do try para que o bloco do Charlie também enxergue a variável
             let phoneJid = null
+            let encaminhadaCharlie = false
+            let destinatarioCharlie = false
             try {
-                // Resolve @lid para número real (@s.whatsapp.net).
-                // Fontes, em ordem: campos da própria mensagem (senderPn/participantPn) → mapa local.
-                // OBS: sock.onWhatsApp() NÃO resolve LID (só aceita número), por isso não é usado.
+                // Resolve @lid para número real (@s.whatsapp.net), quando possível.
                 const ehLid = remoteJid.endsWith('@lid')
                 if (ehLid) {
                     let viaRepo = null
@@ -539,48 +554,53 @@ async function _conectar() {
                         lidMap[remoteJid] = candidato
                         console.log(`🔄 LID resolvido: ${remoteJid} → ${phoneJid}`)
                     } else {
-                        console.log(`⚠️ LID não resolvido ${remoteJid} (pushName=${pushName}) — API tentará lid_map`)
+                        console.log(`⚠️ LID não resolvido ${remoteJid} (pushName=${pushName})`)
                     }
                 }
 
-                await axios.post(process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem', {
-                    usuario_id: usuarioId,
-                    remoteJid,                 // JID original (pode ser @lid)
-                    lid: ehLid ? remoteJid : null,
-                    phoneJid,                  // telefone real, se resolvido
-                    pushName,
-                    text,
-                    fromMe
-                })
-                console.log(`📨 Webhook enviado para IA (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
-            } catch (e) {
-                console.error('Erro ao chamar webhook IA:', e.message)
-            }
+                destinatarioCharlie = isCharlieNumber(remoteJid, phoneJid)
 
-            // ── Cópia independente para o Charlie (opt-in por variáveis de ambiente) ──
-            // Não substitui, intercepta ou altera o webhook original do Prospector.
-            if (CHARLIE_WEBHOOK_URL && CHARLIE_WEBHOOK_TOKEN) {
-                try {
-                    await axios.post(CHARLIE_WEBHOOK_URL, {
+                if (destinatarioCharlie) {
+                    // Número autorizado: encaminha somente ao Charlie. Não chama o Prospector.
+                    if (!CHARLIE_WEBHOOK_URL || !CHARLIE_WEBHOOK_TOKEN) {
+                        console.error('❌ Número autorizado para Charlie, mas CHARLIE_WEBHOOK_URL/TOKEN não estão configurados.')
+                    } else {
+                        await axios.post(CHARLIE_WEBHOOK_URL, {
+                            remoteJid,
+                            phoneJid,
+                            pushName,
+                            text,
+                            fromMe: false,
+                            messageId: msg.key.id || null
+                        }, {
+                            timeout: 15000,
+                            headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
+                        })
+                        encaminhadaCharlie = true
+                        console.log(`📚 Mensagem encaminhada exclusivamente ao Charlie | ${phoneJid || remoteJid}`)
+                    }
+                } else {
+                    // Todos os demais números mantêm o fluxo original do Prospector.
+                    await axios.post(process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem', {
+                        usuario_id: usuarioId,
                         remoteJid,
+                        lid: ehLid ? remoteJid : null,
                         phoneJid,
                         pushName,
                         text,
-                        fromMe: false,
-                        messageId: msg.key.id || null
-                    }, {
-                        timeout: 8000,
-                        headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
+                        fromMe
                     })
-                    console.log('📚 Mensagem encaminhada ao Charlie.')
-                } catch (e) {
-                    // Falha do Charlie não deve interromper o Prospector nem o Typebot.
-                    console.error('Erro ao encaminhar mensagem ao Charlie:', e.response?.status || e.message)
+                    console.log(`📨 Webhook enviado para IA (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
                 }
+            } catch (e) {
+                // Não redireciona uma falha do Charlie ao Prospector: evita respostas do bot errado.
+                console.error(encaminhadaCharlie
+                    ? 'Erro após encaminhar mensagem ao Charlie:'
+                    : 'Erro ao encaminhar mensagem ao destino:', e.response?.status || e.message)
             }
 
             // ── Typebot (só roda se TYPEBOT_URL estiver configurado E USAR_TYPEBOT=true) ──
-            if (TYPEBOT_URL && process.env.USAR_TYPEBOT === 'true') {
+            if (!destinatarioCharlie && TYPEBOT_URL && process.env.USAR_TYPEBOT === 'true') {
                 try {
                     const { data } = await axios.post(TYPEBOT_URL, { message: text, remoteJid })
                     if (data.messages && data.messages.length > 0) {
