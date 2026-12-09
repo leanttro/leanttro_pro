@@ -2,7 +2,7 @@ import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaile
 import { Boom } from '@hapi/boom'
 import axios from 'axios'
 import qrcode from 'qrcode-terminal'
-import QRCode from 'qrcode'           // ← NOVO: gera QR como imagem
+import QRCode from 'qrcode'
 import pino from 'pino'
 import express from 'express'
 import cors from 'cors'
@@ -37,8 +37,7 @@ const app = express()
 app.use(cors())
 app.use(express.json({ limit: '50mb' }))
 
-// Charlie's English: relay opcional e independente. Sem estas duas variáveis,
-// o fluxo do Baileys/Prospector permanece exatamente como antes.
+// Charlie's English: relay opcional e independente.
 const WHATSAPP_ROLE = (process.env.WHATSAPP_ROLE || 'prospector').trim().toLowerCase()
 const CHARLIE_WEBHOOK_URL = (process.env.CHARLIE_WEBHOOK_URL || '').trim()
 const CHARLIE_WEBHOOK_TOKEN = (process.env.CHARLIE_WEBHOOK_TOKEN || '').trim()
@@ -54,26 +53,18 @@ function isConnectedAdmin(metadata, sock) {
     })
 }
 
-
 const httpServer = createServer(app)
-const io = new Server(httpServer, { 
-    cors: { origin: '*', methods: ["GET", "POST"] } 
+const io = new Server(httpServer, {
+    cors: { origin: '*', methods: ["GET", "POST"] }
 })
 
-
 // =====================================================================
-// AUTOCURA DE SESSÃO (Bad MAC / "No matching sessions")
-// Quando as sessões Signal ficam corrompidas, o bot recebe o áudio mas não
-// consegue decifrar. Aqui detectamos isso sozinhos, apagamos SÓ as sessões
-// criptográficas (mantém creds.json = continua logado, sem novo QR) e
-// recriamos o socket.
+// AUTOCURA DE SESSÃO
 // =====================================================================
-// DESLIGADA por padrão: no Baileys 7 (LID) apagar sessões com o socket vivo piora os erros.
-// O próprio Baileys já pede reenvio (retry) ao remetente. Ligue só com AUTOCURA=1.
 const AUTOCURA = process.env.AUTOCURA === '1'
-const AUTOCURA_LIMITE = parseInt(process.env.AUTOCURA_LIMITE || '8')          // nº de falhas...
-const AUTOCURA_JANELA_MS = 3 * 60 * 1000                                       // ...dentro de 3 min
-const AUTOCURA_COOLDOWN_MS = 5 * 60 * 1000                                     // intervalo mínimo entre curas
+const AUTOCURA_LIMITE = parseInt(process.env.AUTOCURA_LIMITE || '8')
+const AUTOCURA_JANELA_MS = 3 * 60 * 1000
+const AUTOCURA_COOLDOWN_MS = 5 * 60 * 1000
 let falhasDecrypt = []
 let curasFeitas = []
 let ultimaCura = 0
@@ -104,14 +95,11 @@ function autoCurar() {
     reiniciarSocket('autocura')
 }
 
-// Logger do Baileys: imprime normal, mas conta "failed to decrypt message"
+// Logger do Baileys
 const logStream = {
     write(line) {
         try {
             const o = JSON.parse(line)
-            // Só conta MAC inválido em conversa 1:1 recebida. "No session record", PreKey, grupos e
-            // mensagens fromMe (sincronização do seu celular) NÃO indicam sessão corrompida — e apagar
-            // sessões por causa deles só piora.
             if (o && o.msg === 'failed to decrypt message'
                 && /Bad MAC/i.test(o.err?.message || '')
                 && !o.key?.fromMe && !String(o.key?.remoteJid || '').endsWith('@g.us')) {
@@ -127,16 +115,19 @@ const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' }, l
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e?.message || e))
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e?.message || e))
 
-// ── Trava de instância: evita 2 containers usando a MESMA sessão (causa clássica de Bad MAC) ──
+// ── Trava de instância ──
 const HOST = process.env.HOSTNAME || os.hostname()
 const LOCK_FILE = () => path.join(AUTH_DIR, '.instance.lock')
 let lockTimer = null
+
 function lerLock() {
     try { return JSON.parse(fs.readFileSync(LOCK_FILE(), 'utf8')) } catch (e) { return null }
 }
+
 function escreverLock() {
     try { fs.writeFileSync(LOCK_FILE(), JSON.stringify({ host: HOST, ts: Date.now() })) } catch (e) {}
 }
+
 async function aguardarLock() {
     const limite = Date.now() + 90000
     while (Date.now() < limite) {
@@ -148,37 +139,41 @@ async function aguardarLock() {
     escreverLock()
     if (!lockTimer) lockTimer = setInterval(escreverLock, 5000)
 }
+
 function liberarLock() {
     try { if (lockTimer) clearInterval(lockTimer) } catch (e) {}
-    try { const l = lerLock(); if (l && l.host === HOST) fs.rmSync(LOCK_FILE(), { force: true }) } catch (e) {}
+    try {
+        const l = lerLock()
+        if (l && l.host === HOST) fs.rmSync(LOCK_FILE(), { force: true })
+    } catch (e) {}
 }
+
 async function desligar() {
     console.log('Encerrando com segurança...')
     try { currentSock?.end(undefined) } catch (e) {}
-    await new Promise(r => setTimeout(r, 800))   // dá tempo de salvar creds
+    await new Promise(r => setTimeout(r, 800))
     liberarLock()
     process.exit(0)
 }
+
 process.on('SIGTERM', desligar)
 process.on('SIGINT', desligar)
 
-// ── REDIS ──────────────────────────────────────────────────────────
+// ── REDIS ──
 const redisClient = createClient({ url: process.env.REDIS_URL || 'redis://redis:6379' })
 redisClient.connect().catch(e => console.error('Redis connect error:', e))
 
 async function salvarQRnoRedis(qrBase64) {
     try { await redisClient.set(`baileys:${WHATSAPP_ROLE}:qr`, qrBase64, { EX: 60 }) } catch(e) {}
 }
+
 async function limparQRnoRedis() {
     try { await redisClient.del(`baileys:${WHATSAPP_ROLE}:qr`) } catch(e) {}
 }
 
 const TYPEBOT_URL = process.env.TYPEBOT_URL
 
-// ── Transcrição de áudio (NOVO) ───────────────────────────────────────────────
-// Liga/desliga com TRANSCREVER_AUDIOS=0 (padrão: ligado).
-// Quando alguém envia áudio no privado, a API transcreve (Groq Whisper) e a
-// transcrição é enviada de volta na mesma conversa.
+// ── Transcrição de áudio ──
 const TRANSCREVER_AUDIOS = process.env.TRANSCREVER_AUDIOS !== '0'
 const TRANSCRICAO_CABECALHO = process.env.TRANSCRICAO_CABECALHO || '🤖 *TRANSCRIÇÃO IA* — seu áudio, por escrito:'
 const AUDIO_URL = (process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem').replace('/webhook/mensagem', '/webhook/audio')
@@ -194,42 +189,50 @@ async function transcreverAudio(buffer, mime, usuarioId) {
     if (!data.ok) console.error(`🔴 API de áudio recusou: erro=${data.erro || 'desconhecido'}`)
     return (data.texto || '').trim()
 }
-let sockGlobal
-let currentSock = null   // socket ativo; sockets antigos sao ignorados (evita reconexao duplicada)
-// AUTH_DIR definido pela função/instância acima
 
-// Apaga o conteudo da sessao (a pasta e um volume, entao nao removemos a pasta em si)
+let sockGlobal
+let currentSock = null
+
+// Apaga o conteúdo da sessão
 function limparSessao() {
     try {
         for (const f of fs.readdirSync(AUTH_DIR)) {
             if (f === '.instance.lock') continue
             fs.rmSync(path.join(AUTH_DIR, f), { recursive: true, force: true })
         }
-    } catch (e) { console.error('Erro ao limpar sessao:', e.message) }
+    } catch (e) {
+        console.error('Erro ao limpar sessao:', e.message)
+    }
 }
 
-// Apaga SÓ as sessões Signal (session-*, sender-key-*). Mantém creds.json e pre-keys:
-// o número continua conectado, sem precisar escanear QR de novo.
+// Apaga SÓ as sessões Signal
 function limparSessoesCripto() {
     let n = 0
     try {
         for (const f of fs.readdirSync(AUTH_DIR)) {
             if (/^(session-|sender-key-|sender-key-memory-)/.test(f)) {
-                fs.rmSync(path.join(AUTH_DIR, f), { force: true }); n++
+                fs.rmSync(path.join(AUTH_DIR, f), { force: true })
+                n++
             }
         }
         console.log(`🧹 ${n} arquivo(s) de sessão Signal removidos (creds mantido).`)
-    } catch (e) { console.error('Erro ao limpar sessões cripto:', e.message) }
+    } catch (e) {
+        console.error('Erro ao limpar sessões cripto:', e.message)
+    }
     return n
 }
 
-// ── Reconexão controlada (sem sockets duplicados, com backoff) ──
+// ── Reconexão controlada ──
 let conectando = false
 let timerReconexao = null
 let tentativas = 0
+
 function agendarReconexao(ms) {
     if (timerReconexao) return
-    timerReconexao = setTimeout(() => { timerReconexao = null; connectToWhatsApp() }, ms)
+    timerReconexao = setTimeout(() => {
+        timerReconexao = null
+        connectToWhatsApp()
+    }, ms)
 }
 
 function reiniciarSocket(motivo) {
@@ -240,11 +243,12 @@ function reiniciarSocket(motivo) {
     try { antigo?.end(undefined) } catch (e) {}
     agendarReconexao(1500)
 }
-let lastQR = null   // ← guarda o último QR gerado
-const lidMap = {}   // mapa LID → JID real (ex: "123...@lid" → "5511...@s.whatsapp.net")
+
+let lastQR = null
+const lidMap = {}
 
 // =====================================================================
-// ROTA QR CODE — acesse no navegador: http://SEU_IP:3001/qrcode
+// ROTA QR CODE
 // =====================================================================
 app.get('/qrcode', async (req, res) => {
     if (!lastQR) {
@@ -256,6 +260,7 @@ app.get('/qrcode', async (req, res) => {
             </body></html>
         `)
     }
+
     try {
         const qrImageUrl = await QRCode.toDataURL(lastQR)
         res.send(`
@@ -275,6 +280,7 @@ app.get('/qrcode', async (req, res) => {
 async function connectToWhatsApp() {
     if (conectando) return
     conectando = true
+
     try {
         await _conectar()
     } catch (e) {
@@ -286,8 +292,10 @@ async function connectToWhatsApp() {
 }
 
 async function _conectar() {
-    // mata socket antigo que tenha sobrado
-    if (currentSock) { try { currentSock.end(undefined) } catch (e) {} currentSock = null }
+    if (currentSock) {
+        try { currentSock.end(undefined) } catch (e) {}
+        currentSock = null
+    }
 
     await aguardarLock()
 
@@ -305,23 +313,21 @@ async function _conectar() {
     const sock = makeWASocket({
         ...(version ? { version } : {}),
         auth: state,
-        logger: baileysLogger,   // conta falhas de descriptografia p/ a autocura
+        logger: baileysLogger,
         printQRInTerminal: false,
-        browser: ["Ubuntu", "Chrome", "122.0.0"],   // ← versão corrigida
+        browser: ["Ubuntu", "Chrome", "122.0.0"],
         generateHighQualityLinkPreview: true,
         syncFullHistory: false,
-        markOnlineOnConnect: false,        // não "rouba" as notificações do celular
+        markOnlineOnConnect: false,
         keepAliveIntervalMs: 25000,
         connectTimeoutMs: 60000,
-        defaultQueryTimeoutMs: 60000,      // evita "Timed Out" nas init queries
-        // Sem isto, o reenvio (retry) pedido pelo destinatário falha e a mensagem
-        // fica como "Aguardando mensagem" no celular dele e no seu.
+        defaultQueryTimeoutMs: 60000,
         getMessage: async (key) => msgStore.get(key.id)?.message || undefined,
         msgRetryCounterCache: retryCache
     })
+
     currentSock = sock
 
-    // Guarda o que enviamos para poder reenviar quando o destinatário pedir retry
     const _enviar = sock.sendMessage.bind(sock)
     sock.sendMessage = async (...args) => {
         const r = await _enviar(...args)
@@ -333,17 +339,19 @@ async function _conectar() {
     }
 
     sock.ev.on('connection.update', async (update) => {
-        if (sock !== currentSock) return   // socket antigo (apos logout/troca de numero)
+        if (sock !== currentSock) return
+
         const { connection, lastDisconnect, qr } = update
 
         if (qr) {
-            lastQR = qr  // ← salva para a rota /qrcode
+            lastQR = qr
             console.log('\n👇 QR disponível em: http://localhost:3000/qrcode')
             qrcode.generate(qr, { small: true })
+
             try {
                 const qrImageUrl = await QRCode.toDataURL(qr)
                 io.emit('qr_code', { qr: qrImageUrl })
-                await salvarQRnoRedis(qrImageUrl)  // ← salva no Redis
+                await salvarQRnoRedis(qrImageUrl)
             } catch(e) {}
         }
 
@@ -351,8 +359,13 @@ async function _conectar() {
             lastQR = null
             sockGlobal = null
             limparQRnoRedis()
-            const codigo = (lastDisconnect?.error instanceof Boom) ? lastDisconnect.error.output?.statusCode : undefined
+
+            const codigo = (lastDisconnect?.error instanceof Boom)
+                ? lastDisconnect.error.output?.statusCode
+                : undefined
+
             console.log(`Conexão fechada (código ${codigo ?? 'desconhecido'}).`)
+
             if (codigo === DisconnectReason.loggedOut) {
                 console.log('Sessao encerrada pelo celular. Limpando sessao e gerando novo QR...')
                 limparSessao()
@@ -360,17 +373,22 @@ async function _conectar() {
                 agendarReconexao(1000)
                 return
             }
+
             if (codigo === DisconnectReason.badSession) {
                 console.log('Sessão inválida (badSession). Limpando sessões Signal...')
                 limparSessoesCripto()
             }
+
             let espera = Math.min(30000, 2000 * Math.pow(2, tentativas++))
+
             if (codigo === DisconnectReason.connectionReplaced) {
                 console.log('⚠️ Conexão substituída: OUTRA instância/dispositivo está usando esta sessão. Aguardando 30s.')
                 espera = 30000
             }
+
             console.log(`Reconectando em ${Math.round(espera / 1000)}s...`)
             agendarReconexao(espera)
+
         } else if (connection === 'open') {
             lastQR = null
             limparQRnoRedis()
@@ -383,20 +401,18 @@ async function _conectar() {
 
     sock.ev.on('creds.update', saveCreds)
 
-    // Constrói mapa LID → número real para resolver @lid nas mensagens recebidas
+    // Constrói mapa LID → número real
     sock.ev.on('contacts.upsert', (contacts) => {
         for (const c of contacts) {
             if (c.lid && c.id) {
                 lidMap[c.lid] = c.id
             }
-            // também indexa o próprio JID caso venha como lid no futuro
             if (c.id && c.id.endsWith('@lid') && c.notify) {
                 lidMap[c.id] = c.id
             }
         }
     })
 
-    // Evento oficial: o contato compartilhou o número (LID → telefone)
     sock.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
         if (lid && jid) {
             lidMap[lid] = jid
@@ -412,41 +428,49 @@ async function _conectar() {
         }
     })
 
-    // IMPORTANTE: mensagens que chegam enquanto o bot estava desconectado/reconectando vêm como
-    // type='append' (fila offline). Antes elas eram IGNORADAS — e era aí que sumiam os áudios.
-    // Agora processamos as recentes (últimos 10 min) que não sejam suas.
+    // Processa mensagens recentes da fila offline
     const JANELA_APPEND_MS = 10 * 60 * 1000
+
     const tsMs = (t) => {
-        const n = (t && typeof t === 'object' && typeof t.toNumber === 'function') ? t.toNumber() : Number(t)
+        const n = (t && typeof t === 'object' && typeof t.toNumber === 'function')
+            ? t.toNumber()
+            : Number(t)
         return n ? n * 1000 : 0
     }
+
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (sock !== currentSock) return
+
         for (const m of messages) {
             try {
                 if (type !== 'notify') {
                     const idade = Date.now() - tsMs(m.messageTimestamp)
+
                     if (!m.message || m.key?.fromMe || !tsMs(m.messageTimestamp) || idade > JANELA_APPEND_MS) continue
+
                     console.log(`📬 Mensagem da fila offline (type=${type}, ${Math.round(idade / 1000)}s atrás) — processando`)
                 }
+
                 await processarMensagem(m)
-            } catch (e) { console.error('Erro ao processar mensagem:', e?.message || e) }
+
+            } catch (e) {
+                console.error('Erro ao processar mensagem:', e?.message || e)
+            }
         }
     })
 
     async function processarMensagem(msg) {
         if (!msg?.key?.remoteJid) return
+
         if (!msg.message) {
-            // mensagem que não foi descriptografada (Bad MAC etc.): o log já conta p/ a autocura
             console.log(`⚠️ Mensagem sem conteúdo (falha ao descriptografar) id=${msg.key.id} de ${msg.key.remoteJid}`)
             return
         }
 
-        // Desembrulha mensagens temporárias / "ver uma vez" (senão o áudio nem é reconhecido)
         msg = { ...msg, message: normalizeMessageContent(msg.message) || msg.message }
 
-        // Evita tratar duas vezes a mesma mensagem (ex.: chegou como append e depois como notify)
         const idUnico = msg.key.id
+
         if (idUnico) {
             if (idsProcessados.has(idUnico)) return
             idsProcessados.add(idUnico)
@@ -454,112 +478,265 @@ async function _conectar() {
         }
 
         const remoteJid = msg.key.remoteJid
+
         console.log(`📥 Mensagem recebida: tipo=${Object.keys(msg.message)[0]} de=${remoteJid} fromMe=${!!msg.key.fromMe}`)
 
         const isGroup = remoteJid.endsWith('@g.us')
-        // As instâncias são isoladas por função: Prospector só privado; Charlie só grupos.
+
+        // Prospector continua somente no privado.
+        // Charlie agora recebe mensagens de grupos e conversas privadas.
         if (WHATSAPP_ROLE === 'prospector' && isGroup) return
-        if (WHATSAPP_ROLE === 'charlie' && !isGroup) return
 
-        const pushName  = msg.pushName || ''
-        const fromMe    = msg.key.fromMe || false
+        const pushName = msg.pushName || ''
+        const fromMe = msg.key.fromMe || false
 
-        const text      = msg.message?.conversation
-                       || msg.message?.extendedTextMessage?.text
-                       || null
+        const text = msg.message?.conversation
+            || msg.message?.extendedTextMessage?.text
+            || null
 
-        const imageMsg   = msg.message?.imageMessage
-        const videoMsg   = msg.message?.videoMessage
-        const audioMsg   = msg.message?.audioMessage
+        const imageMsg = msg.message?.imageMessage
+        const videoMsg = msg.message?.videoMessage
+        const audioMsg = msg.message?.audioMessage
         const stickerMsg = msg.message?.stickerMessage
 
         if (text) {
             io.emit('nova_mensagem', { remoteJid, pushName, text, fromMe })
+
         } else if (imageMsg) {
             try {
-                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage })
+                const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
+                    logger: pino({ level: 'silent' }),
+                    reuploadRequest: sock.updateMediaMessage
+                })
+
                 const base64 = buffer.toString('base64')
-                const mime   = imageMsg.mimetype || 'image/jpeg'
-                io.emit('nova_mensagem', { remoteJid, pushName, fromMe, mediaType: 'image', mediaBase64: `data:${mime};base64,${base64}`, caption: imageMsg.caption || '' })
+                const mime = imageMsg.mimetype || 'image/jpeg'
+
+                io.emit('nova_mensagem', {
+                    remoteJid,
+                    pushName,
+                    fromMe,
+                    mediaType: 'image',
+                    mediaBase64: `data:${mime};base64,${base64}`,
+                    caption: imageMsg.caption || ''
+                })
+
             } catch(e) {
-                io.emit('nova_mensagem', { remoteJid, pushName, fromMe, text: '📷 Imagem (erro ao baixar)' })
+                io.emit('nova_mensagem', {
+                    remoteJid,
+                    pushName,
+                    fromMe,
+                    text: '📷 Imagem (erro ao baixar)'
+                })
             }
+
         } else if (videoMsg) {
             try {
-                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage })
+                const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
+                    logger: pino({ level: 'silent' }),
+                    reuploadRequest: sock.updateMediaMessage
+                })
+
                 const base64 = buffer.toString('base64')
-                const mime   = videoMsg.mimetype || 'video/mp4'
-                io.emit('nova_mensagem', { remoteJid, pushName, fromMe, mediaType: 'video', mediaBase64: `data:${mime};base64,${base64}`, caption: videoMsg.caption || '' })
+                const mime = videoMsg.mimetype || 'video/mp4'
+
+                io.emit('nova_mensagem', {
+                    remoteJid,
+                    pushName,
+                    fromMe,
+                    mediaType: 'video',
+                    mediaBase64: `data:${mime};base64,${base64}`,
+                    caption: videoMsg.caption || ''
+                })
+
             } catch(e) {
-                io.emit('nova_mensagem', { remoteJid, pushName, fromMe, text: '🎥 Vídeo (erro ao baixar)' })
+                io.emit('nova_mensagem', {
+                    remoteJid,
+                    pushName,
+                    fromMe,
+                    text: '🎥 Vídeo (erro ao baixar)'
+                })
             }
+
         } else if (audioMsg) {
             try {
                 console.log(`🎤 Áudio recebido (${audioMsg.seconds || '?'}s) de ${remoteJid} — baixando...`)
-                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage })
-                console.log(`🎤 Áudio baixado: ${buffer.length} bytes`)
-                const base64 = buffer.toString('base64')
-                const mime   = audioMsg.mimetype || 'audio/ogg; codecs=opus'
-                io.emit('nova_mensagem', { remoteJid, pushName, fromMe, mediaType: 'audio', mediaBase64: `data:${mime};base64,${base64}` })
 
-                // ── Transcrição automática (só áudios RECEBIDOS, só no privado) ──
+                const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
+                    logger: pino({ level: 'silent' }),
+                    reuploadRequest: sock.updateMediaMessage
+                })
+
+                console.log(`🎤 Áudio baixado: ${buffer.length} bytes`)
+
+                const base64 = buffer.toString('base64')
+                const mime = audioMsg.mimetype || 'audio/ogg; codecs=opus'
+
+                io.emit('nova_mensagem', {
+                    remoteJid,
+                    pushName,
+                    fromMe,
+                    mediaType: 'audio',
+                    mediaBase64: `data:${mime};base64,${base64}`
+                })
+
+                // Transcrição automática: somente Prospector, privado.
                 if (WHATSAPP_ROLE === 'prospector' && !remoteJid.endsWith('@g.us') && TRANSCREVER_AUDIOS && !fromMe && !audiosJaTratados.has(msg.key.id)) {
                     audiosJaTratados.add(msg.key.id)
-                    if (audiosJaTratados.size > 500) audiosJaTratados.delete(audiosJaTratados.values().next().value)
-                    // roda em segundo plano para não travar o resto do fluxo
+
+                    if (audiosJaTratados.size > 500) {
+                        audiosJaTratados.delete(audiosJaTratados.values().next().value)
+                    }
+
                     ;(async () => {
                         try {
                             const usuarioId = parseInt(process.env.USUARIO_ID || '1')
+
                             await sock.sendPresenceUpdate('composing', remoteJid)
+
                             console.log(`🎙️ Enviando áudio para transcrição: ${AUDIO_URL}`)
+
                             const texto = await transcreverAudio(buffer, mime.split(';')[0], usuarioId)
+
                             await sock.sendPresenceUpdate('paused', remoteJid)
-                            if (!texto) { console.log(`🎙️ Áudio sem fala reconhecida (${remoteJid})`); return }
+
+                            if (!texto) {
+                                console.log(`🎙️ Áudio sem fala reconhecida (${remoteJid})`)
+                                return
+                            }
+
                             const resposta = `${TRANSCRICAO_CABECALHO}\n\n${texto}`
+
                             await sock.sendMessage(remoteJid, { text: resposta })
-                            io.emit('nova_mensagem', { remoteJid, text: resposta, fromMe: true })
+
+                            io.emit('nova_mensagem', {
+                                remoteJid,
+                                text: resposta,
+                                fromMe: true
+                            })
+
                             console.log(`🎙️ Transcrição enviada para ${remoteJid} (${texto.length} caracteres)`)
+
                         } catch (e) {
-                            // falha silenciosa: nunca manda erro para o cliente
                             console.error(`❌ Erro ao transcrever áudio (${AUDIO_URL}):`, e.message)
                         }
                     })()
                 }
+
             } catch(e) {
                 console.error(`❌ ERRO ao baixar/decifrar áudio de ${remoteJid}:`, e?.message || e)
                 registrarFalhaDecrypt('download-audio')
-                io.emit('nova_mensagem', { remoteJid, pushName, fromMe, text: '🎵 Áudio (erro ao baixar)' })
+                io.emit('nova_mensagem', {
+                    remoteJid,
+                    pushName,
+                    fromMe,
+                    text: '🎵 Áudio (erro ao baixar)'
+                })
             }
+
         } else if (stickerMsg) {
-            io.emit('nova_mensagem', { remoteJid, pushName, fromMe, text: '🎨 Sticker' })
+            io.emit('nova_mensagem', {
+                remoteJid,
+                pushName,
+                fromMe,
+                text: '🎨 Sticker'
+            })
         }
 
         if (!fromMe && text) {
             const usuarioId = parseInt(process.env.USUARIO_ID || '1')
+
             if (WHATSAPP_ROLE === 'charlie') {
-                // Charlie recebe somente mensagens de grupos nos quais o número conectado é admin.
-                const groupJid = remoteJid
-                let participantJid = msg.key.participant || msg.key.participantPn || msg.key.remoteJidAlt || ''
-                if (participantJid && participantJid.endsWith('@lid')) {
-                    try {
-                        const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(participantJid)
-                        if (pn && pn.endsWith('@s.whatsapp.net')) participantJid = pn
-                    } catch (e) {}
-                }
-                if (!participantJid) {
-                    console.log(`⚠️ Charlie: participante não identificado no grupo ${groupJid}; ignorando.`)
-                } else if (!CHARLIE_WEBHOOK_URL || !CHARLIE_WEBHOOK_TOKEN) {
+
+                if (!CHARLIE_WEBHOOK_URL || !CHARLIE_WEBHOOK_TOKEN) {
                     console.error('❌ Instância Charlie sem CHARLIE_WEBHOOK_URL/TOKEN.')
+
+                } else if (isGroup) {
+
+                    // Charlie em grupos: mantém a validação de administrador.
+                    const groupJid = remoteJid
+
+                    let participantJid = msg.key.participant
+                        || msg.key.participantPn
+                        || msg.key.remoteJidAlt
+                        || ''
+
+                    if (participantJid && participantJid.endsWith('@lid')) {
+                        try {
+                            const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(participantJid)
+                            if (pn && pn.endsWith('@s.whatsapp.net')) participantJid = pn
+                        } catch (e) {}
+                    }
+
+                    if (!participantJid) {
+                        console.log(`⚠️ Charlie: participante não identificado no grupo ${groupJid}; ignorando.`)
+
+                    } else {
+                        try {
+                            const metadata = await sock.groupMetadata(groupJid)
+
+                            if (!isConnectedAdmin(metadata, sock)) {
+                                console.log(`⛔ Charlie suspenso: número conectado não é admin em ${groupJid}.`)
+
+                            } else {
+                                await axios.post(CHARLIE_WEBHOOK_URL, {
+                                    remoteJid: groupJid,
+                                    groupJid,
+                                    participantJid,
+                                    pushName,
+                                    text,
+                                    fromMe: false,
+                                    messageId: msg.key.id || null
+                                }, {
+                                    timeout: 20000,
+                                    headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
+                                })
+
+                                console.log(`📚 Mensagem de grupo encaminhada ao Charlie | grupo=${groupJid} | aluno=${participantJid}`)
+                            }
+
+                        } catch (e) {
+                            console.error('❌ Falha no encaminhamento de grupo Charlie:', e.response?.status || e.message)
+                        }
+                    }
+
                 } else {
-                    try {
-                        const metadata = await sock.groupMetadata(groupJid)
-                        if (!isConnectedAdmin(metadata, sock)) {
-                            console.log(`⛔ Charlie suspenso: número conectado não é admin em ${groupJid}.`)
-                        } else {
+
+                    // Charlie no privado: encaminha as respostas dos alunos.
+                    let phoneJid = remoteJid.endsWith('@s.whatsapp.net')
+                        ? remoteJid
+                        : null
+
+                    if (remoteJid.endsWith('@lid')) {
+                        let viaRepo = null
+
+                        try {
+                            viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid)
+                        } catch (e) {}
+
+                        const candidato =
+                            msg.key.remoteJidAlt ||
+                            msg.key.senderPn ||
+                            msg.key.participantPn ||
+                            viaRepo ||
+                            lidMap[remoteJid]
+
+                        if (candidato && candidato.endsWith('@s.whatsapp.net')) {
+                            phoneJid = candidato
+                            lidMap[remoteJid] = candidato
+
+                            console.log(`🔄 Charlie: LID privado resolvido: ${remoteJid} → ${phoneJid}`)
+                        }
+                    }
+
+                    if (!phoneJid) {
+                        console.log(`⚠️ Charlie: não foi possível resolver o telefone do privado ${remoteJid}; mensagem ignorada para evitar perfil LID.`)
+
+                    } else {
+                        try {
                             await axios.post(CHARLIE_WEBHOOK_URL, {
-                                remoteJid: groupJid,
-                                groupJid,
-                                participantJid,
+                                remoteJid: phoneJid,
+                                phoneJid,
                                 pushName,
                                 text,
                                 fromMe: false,
@@ -568,58 +745,108 @@ async function _conectar() {
                                 timeout: 20000,
                                 headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
                             })
-                            console.log(`📚 Mensagem de grupo encaminhada ao Charlie | grupo=${groupJid} | aluno=${participantJid}`)
+
+                            console.log(`📩 Mensagem privada encaminhada ao Charlie | aluno=${phoneJid}`)
+
+                        } catch (e) {
+                            console.error('❌ Falha no encaminhamento privado Charlie:', e.response?.status || e.message)
                         }
-                    } catch (e) {
-                        console.error('❌ Falha no encaminhamento de grupo Charlie:', e.response?.status || e.message)
                     }
                 }
+
             } else {
-                // Instância Prospector: preserva o fluxo privado original, sem roteamento Charlie.
+
+                // Instância Prospector: preserva o fluxo privado original.
                 let phoneJid = null
                 const ehLid = remoteJid.endsWith('@lid')
+
                 try {
                     if (ehLid) {
                         let viaRepo = null
-                        try { viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid) } catch (e) {}
-                        const candidato = msg.key.remoteJidAlt || msg.key.senderPn || msg.key.participantPn || viaRepo || lidMap[remoteJid]
+
+                        try {
+                            viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid)
+                        } catch (e) {}
+
+                        const candidato =
+                            msg.key.remoteJidAlt ||
+                            msg.key.senderPn ||
+                            msg.key.participantPn ||
+                            viaRepo ||
+                            lidMap[remoteJid]
+
                         if (candidato && candidato.endsWith('@s.whatsapp.net')) {
                             phoneJid = candidato
                             lidMap[remoteJid] = candidato
                             console.log(`🔄 LID resolvido: ${remoteJid} → ${phoneJid}`)
                         }
                     }
+
                     await axios.post(process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem', {
-                        usuario_id: usuarioId, remoteJid, lid: ehLid ? remoteJid : null,
-                        phoneJid, pushName, text, fromMe
+                        usuario_id: usuarioId,
+                        remoteJid,
+                        lid: ehLid ? remoteJid : null,
+                        phoneJid,
+                        pushName,
+                        text,
+                        fromMe
                     })
+
                     console.log(`📨 Webhook Prospector enviado (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
+
                 } catch (e) {
                     console.error('Erro ao encaminhar mensagem ao Prospector:', e.response?.status || e.message)
                 }
             }
 
-            // ── Typebot (só roda se TYPEBOT_URL estiver configurado E USAR_TYPEBOT=true) ──
+            // Typebot: somente Prospector.
             if (WHATSAPP_ROLE === 'prospector' && TYPEBOT_URL && process.env.USAR_TYPEBOT === 'true') {
                 try {
                     const { data } = await axios.post(TYPEBOT_URL, { message: text, remoteJid })
+
                     if (data.messages && data.messages.length > 0) {
                         for (const message of data.messages) {
                             await sock.sendPresenceUpdate('composing', remoteJid)
                             await new Promise(r => setTimeout(r, 800))
+
                             if (message.type === 'text') {
-                                const responseText = message.content.richText.map(n => n.children.map(c => c.text).join('')).join('\n')
+                                const responseText = message.content.richText
+                                    .map(n => n.children.map(c => c.text).join(''))
+                                    .join('\n')
+
                                 await sock.sendMessage(remoteJid, { text: responseText })
-                                io.emit('nova_mensagem', { remoteJid, text: responseText, fromMe: true })
+
+                                io.emit('nova_mensagem', {
+                                    remoteJid,
+                                    text: responseText,
+                                    fromMe: true
+                                })
+
                             } else if (message.type === 'image') {
                                 await sock.sendMessage(remoteJid, { image: { url: message.content.url } })
-                                io.emit('nova_mensagem', { remoteJid, text: 'Imagem enviada', fromMe: true })
+
+                                io.emit('nova_mensagem', {
+                                    remoteJid,
+                                    text: 'Imagem enviada',
+                                    fromMe: true
+                                })
+
                             } else if (message.type === 'audio') {
-                                await sock.sendMessage(remoteJid, { audio: { url: message.content.url }, mimetype: 'audio/mp4', ptt: true })
-                                io.emit('nova_mensagem', { remoteJid, text: 'Áudio enviado', fromMe: true })
+                                await sock.sendMessage(remoteJid, {
+                                    audio: { url: message.content.url },
+                                    mimetype: 'audio/mp4',
+                                    ptt: true
+                                })
+
+                                io.emit('nova_mensagem', {
+                                    remoteJid,
+                                    text: 'Áudio enviado',
+                                    fromMe: true
+                                })
                             }
                         }
                     }
+
                 } catch (error) {
                     console.error('❌ ERRO NA INTEGRAÇÃO COM TYPEBOT:', error.response?.data || error.message)
                 }
@@ -628,61 +855,114 @@ async function _conectar() {
     }
 }
 
+// ── WebSocket ──
 io.on('connection', (socket) => {
     console.log('Interface web conectada no WebSocket')
 
-    // Se já tem QR pendente, envia imediatamente para quem acabou de conectar
     if (lastQR) {
-        QRCode.toDataURL(lastQR).then(url => socket.emit('qr_code', { qr: url })).catch(() => {})
+        QRCode.toDataURL(lastQR)
+            .then(url => socket.emit('qr_code', { qr: url }))
+            .catch(() => {})
     }
 
     socket.on('enviar_resposta', async (data) => {
         if (!sockGlobal || !data.jid) return
+
         try {
             if (data.mediaBase64) {
                 const matches = data.mediaBase64.match(/^data:([^;]+);base64,(.+)$/)
                 if (!matches) return
-                const mime   = matches[1]
+
+                const mime = matches[1]
                 const buffer = Buffer.from(matches[2], 'base64')
                 const caption = data.caption || ''
+
                 if (data.mediaType === 'video') {
-                    await sockGlobal.sendMessage(data.jid, { video: buffer, caption, mimetype: mime })
+                    await sockGlobal.sendMessage(data.jid, {
+                        video: buffer,
+                        caption,
+                        mimetype: mime
+                    })
                 } else {
-                    await sockGlobal.sendMessage(data.jid, { image: buffer, caption, mimetype: mime })
+                    await sockGlobal.sendMessage(data.jid, {
+                        image: buffer,
+                        caption,
+                        mimetype: mime
+                    })
                 }
-                io.emit('nova_mensagem', { remoteJid: data.jid, fromMe: true, mediaType: data.mediaType, mediaBase64: data.mediaBase64, caption })
+
+                io.emit('nova_mensagem', {
+                    remoteJid: data.jid,
+                    fromMe: true,
+                    mediaType: data.mediaType,
+                    mediaBase64: data.mediaBase64,
+                    caption
+                })
+
             } else if (data.text) {
                 await sockGlobal.sendMessage(data.jid, { text: data.text })
-                io.emit('nova_mensagem', { remoteJid: data.jid, text: data.text, fromMe: true })
+
+                io.emit('nova_mensagem', {
+                    remoteJid: data.jid,
+                    text: data.text,
+                    fromMe: true
+                })
             }
+
         } catch (err) {
             console.error('Erro ao responder via painel:', err)
         }
     })
 })
 
+// ── Lista grupos em que Charlie é administrador ──
 app.get('/groups', async (req, res) => {
-    if (WHATSAPP_ROLE !== 'charlie') return res.status(403).json({ error: 'Endpoint disponível apenas na instância Charlie.' })
-    if (!sockGlobal?.user) return res.status(503).json({ connected: false, groups: [] })
+    if (WHATSAPP_ROLE !== 'charlie') {
+        return res.status(403).json({
+            error: 'Endpoint disponível apenas na instância Charlie.'
+        })
+    }
+
+    if (!sockGlobal?.user) {
+        return res.status(503).json({ connected: false, groups: [] })
+    }
+
     try {
         const groups = await sockGlobal.groupFetchAllParticipating()
         const result = []
+
         for (const [id, group] of Object.entries(groups || {})) {
             let metadata = group
-            try { metadata = await sockGlobal.groupMetadata(id) } catch (e) {}
+
+            try {
+                metadata = await sockGlobal.groupMetadata(id)
+            } catch (e) {}
+
             if (isConnectedAdmin(metadata, sockGlobal)) {
-                result.push({ id, subject: metadata.subject || group.subject || id, size: metadata.participants?.length || 0, isAdmin: true })
+                result.push({
+                    id,
+                    subject: metadata.subject || group.subject || id,
+                    size: metadata.participants?.length || 0,
+                    isAdmin: true
+                })
             }
         }
+
         res.json({ connected: true, groups: result })
+
     } catch (e) {
         console.error('Falha ao listar grupos:', e.message)
-        res.status(500).json({ connected: true, groups: [], error: e.message })
+        res.status(500).json({
+            connected: true,
+            groups: [],
+            error: e.message
+        })
     }
 })
 
 app.get('/qrcode-json', async (req, res) => {
     if (!lastQR) return res.json({ qr: null })
+
     try {
         const qrImageUrl = await QRCode.toDataURL(lastQR)
         res.json({ qr: qrImageUrl })
@@ -691,21 +971,27 @@ app.get('/qrcode-json', async (req, res) => {
     }
 })
 
-// Desconecta o numero atual, apaga a sessao e gera um QR novo
+// Desconecta o número atual, apaga a sessão e gera um QR novo.
 app.post('/logout', async (req, res) => {
     try {
         const antigo = currentSock
-        currentSock = null          // handlers do socket antigo passam a ser ignorados
+
+        currentSock = null
         sockGlobal = null
         lastQR = null
+
         await limparQRnoRedis()
+
         if (antigo) {
             try { await antigo.logout() } catch (e) {}
             try { antigo.end(undefined) } catch (e) {}
         }
+
         limparSessao()
         setTimeout(connectToWhatsApp, 1000)
+
         res.json({ ok: true })
+
     } catch (e) {
         res.status(500).json({ ok: false, error: e.message })
     }
@@ -713,16 +999,31 @@ app.post('/logout', async (req, res) => {
 
 app.get('/status', (req, res) => {
     if (sockGlobal && sockGlobal.user) {
-        res.json({ connected: true, number: sockGlobal.user.id.split(':')[0], role: WHATSAPP_ROLE, problemaSessao })
+        res.json({
+            connected: true,
+            number: sockGlobal.user.id.split(':')[0],
+            role: WHATSAPP_ROLE,
+            problemaSessao
+        })
     } else {
-        res.json({ connected: false, number: "", role: WHATSAPP_ROLE, qrPending: !!lastQR, problemaSessao })
+        res.json({
+            connected: false,
+            number: "",
+            role: WHATSAPP_ROLE,
+            qrPending: !!lastQR,
+            problemaSessao
+        })
     }
 })
 
 // Diagnóstico da criptografia
 app.get('/diagnostico', (req, res) => {
     let arquivos = []
-    try { arquivos = fs.readdirSync(AUTH_DIR) } catch (e) {}
+
+    try {
+        arquivos = fs.readdirSync(AUTH_DIR)
+    } catch (e) {}
+
     res.json({
         host: HOST,
         conectado: !!(sockGlobal && sockGlobal.user),
@@ -734,34 +1035,66 @@ app.get('/diagnostico', (req, res) => {
     })
 })
 
-// Limpa as sessões Signal à mão (mantém o login) e reinicia o socket
+// Limpa as sessões Signal manualmente e reinicia o socket.
 app.post('/reset-sessoes', (req, res) => {
     const n = limparSessoesCripto()
+
     problemaSessao = false
     curasFeitas = []
+
     reiniciarSocket('reset manual')
+
     res.json({ ok: true, removidos: n })
 })
 
 app.post('/disparar', async (req, res) => {
     try {
         const { number, message, image, videoUrl } = req.body
-        if (!sockGlobal) return res.status(503).json({ error: "WhatsApp não conectado." })
-        if (!number || !message) return res.status(400).json({ error: "Número e mensagem são obrigatórios." })
-        // Se vier JID completo (com @), usa direto; senão monta com @s.whatsapp.net
-        const jid = number.includes('@') ? number : `${number}@s.whatsapp.net`
+
+        if (!sockGlobal) {
+            return res.status(503).json({ error: "WhatsApp não conectado." })
+        }
+
+        if (!number || !message) {
+            return res.status(400).json({ error: "Número e mensagem são obrigatórios." })
+        }
+
+        const jid = number.includes('@')
+            ? number
+            : `${number}@s.whatsapp.net`
+
         await sockGlobal.sendPresenceUpdate('composing', jid)
         await new Promise(r => setTimeout(r, 1500))
+
         if (videoUrl) {
-            await sockGlobal.sendMessage(jid, { video: { url: videoUrl }, caption: message })
+            await sockGlobal.sendMessage(jid, {
+                video: { url: videoUrl },
+                caption: message
+            })
+
         } else if (image) {
-            await sockGlobal.sendMessage(jid, { image: Buffer.from(image, 'base64'), caption: message })
+            await sockGlobal.sendMessage(jid, {
+                image: Buffer.from(image, 'base64'),
+                caption: message
+            })
+
         } else {
             await sockGlobal.sendMessage(jid, { text: message })
         }
-        io.emit('nova_mensagem', { remoteJid: jid, text: message, fromMe: true })
+
+        io.emit('nova_mensagem', {
+            remoteJid: jid,
+            text: message,
+            fromMe: true
+        })
+
         console.log(`🚀 Mensagem enviada via API para: ${number}`)
-        res.status(200).json({ status: "success", message: "Disparo efetuado" })
+
+        res.status(200).json({
+            status: "success",
+            message: "Disparo efetuado"
+        })
+
     } catch (error) {
         console.error("Falha no disparo via API:", error)
         res.status(500).json({ error: error.message })
@@ -771,15 +1104,34 @@ app.post('/disparar', async (req, res) => {
 app.post('/ia-responder', async (req, res) => {
     try {
         const { number, message } = req.body
-        if (!sockGlobal) return res.status(503).json({ error: "WhatsApp não conectado." })
-        if (!number || !message) return res.status(400).json({ error: "number e message são obrigatórios." })
-        const jid = number.includes('@') ? number : `${number}@s.whatsapp.net`
+
+        if (!sockGlobal) {
+            return res.status(503).json({ error: "WhatsApp não conectado." })
+        }
+
+        if (!number || !message) {
+            return res.status(400).json({ error: "number e message são obrigatórios." })
+        }
+
+        const jid = number.includes('@')
+            ? number
+            : `${number}@s.whatsapp.net`
+
         await sockGlobal.sendPresenceUpdate('composing', jid)
         await new Promise(r => setTimeout(r, 1200))
+
         await sockGlobal.sendMessage(jid, { text: message })
-        io.emit('nova_mensagem', { remoteJid: jid, text: message, fromMe: true })
+
+        io.emit('nova_mensagem', {
+            remoteJid: jid,
+            text: message,
+            fromMe: true
+        })
+
         console.log(`🤖 IA Vendedora respondeu para: ${number}`)
+
         res.status(200).json({ status: "success" })
+
     } catch (error) {
         console.error("Erro no /ia-responder:", error)
         res.status(500).json({ error: error.message })
@@ -787,6 +1139,7 @@ app.post('/ia-responder', async (req, res) => {
 })
 
 const PORT = process.env.PORT || 3000
+
 httpServer.listen(PORT, () => {
     console.log(`🚀 SERVIDOR RODANDO NA PORTA ${PORT}`)
     console.log('📱 QR Code disponível em: /qrcode')
