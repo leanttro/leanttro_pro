@@ -401,6 +401,43 @@ def verify_panel_token(token: str | None) -> None:
         raise HTTPException(status_code=401, detail="Token do painel inválido.")
 
 
+def normalize_student_jid(value: str) -> str:
+    """Normaliza JIDs do WhatsApp, removendo o sufixo de dispositivo (:0, :1 etc.)."""
+    value = str(value or "").strip()
+    if "@" in value:
+        local, server = value.rsplit("@", 1)
+        local = local.split(":", 1)[0]
+        return f"{local}@{server}"
+    digits = re.sub(r"\D", "", value)
+    return f"{digits}@s.whatsapp.net" if digits else ""
+
+
+def resolve_student_jid(value: str) -> str:
+    """Localiza também perfis antigos salvos com sufixo de dispositivo."""
+    normalized = normalize_student_jid(value)
+    if not normalized:
+        return ""
+    conn = _learning_connect()
+    try:
+        row = conn.execute(
+            "SELECT jid FROM learning_profiles WHERE jid=?",
+            (normalized,),
+        ).fetchone()
+        if row:
+            return str(row["jid"])
+        local, separator, server = normalized.partition("@")
+        if separator and server == "s.whatsapp.net" and local.isdigit():
+            row = conn.execute(
+                "SELECT jid FROM learning_profiles WHERE jid LIKE ? ORDER BY updated_at DESC LIMIT 1",
+                (f"{local}:%@s.whatsapp.net",),
+            ).fetchone()
+            if row:
+                return str(row["jid"])
+        return normalized
+    finally:
+        conn.close()
+
+
 def get_active_group(group_jid: str) -> dict[str, Any] | None:
     init_charlie_db()
     conn = get_charlie_db()
@@ -801,8 +838,7 @@ async def charlie_learning_dashboard() -> dict[str, Any]:
 async def charlie_student_detail(phone: str) -> dict[str, Any]:
     """Histórico e plano pedagógico de um aluno específico."""
     init_charlie_db()
-    digits = re.sub(r"\D", "", phone)
-    jid = digits + "@s.whatsapp.net"
+    jid = resolve_student_jid(phone)
     conn = get_charlie_db()
     try:
         profile = conn.execute("SELECT * FROM learning_profiles WHERE jid=?", (jid,)).fetchone()
@@ -830,8 +866,8 @@ async def charlie_student_detail(phone: str) -> dict[str, Any]:
 @router.post("/charlie/api/student/{phone}/lesson")
 async def charlie_start_personal_lesson(phone: str) -> dict[str, Any]:
     """Gera e envia uma primeira aula baseada nas prioridades do aluno."""
-    digits = re.sub(r"\D", "", phone)
-    jid = digits + "@s.whatsapp.net"
+    jid = resolve_student_jid(phone)
+    digits = re.sub(r"\D", "", jid.split("@", 1)[0])
     profile = get_profile(jid)
     if not profile:
         raise HTTPException(status_code=404, detail="Aluno sem perfil pedagógico.")
@@ -898,7 +934,7 @@ async def charlie_webhook_message(
     raw_text = str(payload.get("text") or "").strip()
     if not raw_text:
         return {"ok": True, "ignored": "not_text"}
-    student_jid = participant_jid
+    student_jid = normalize_student_jid(participant_jid)
     push_name = str(payload.get("pushName") or "")[:100]
 
     # Em grupo, Charlie só inicia uma conversa quando chamado por !charlie.
