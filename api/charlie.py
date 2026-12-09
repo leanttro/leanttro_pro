@@ -393,6 +393,39 @@ def is_cancel_diagnostic_request(text: str) -> bool:
     return text.lower().strip() in {"cancelar nivelamento","parar teste","cancel test","stop test"}
 
 
+def is_explicit_help_request(text: str) -> bool:
+    """Identifica dúvidas dirigidas ao Charlie, inclusive durante um nivelamento."""
+    normalized = re.sub(r"\s+", " ", str(text or "").lower()).strip()
+    if not normalized:
+        return False
+
+    # Chamar o professor pelo nome é sempre uma solicitação explícita.
+    if re.search(r"\bcharlie\b", normalized):
+        return True
+
+    # Dúvidas comuns em inglês e português. Evita responder a toda mensagem
+    # em inglês: é necessário haver uma construção típica de pergunta/pedido.
+    patterns = (
+        r"\bwhat\s+(?:is|are|does|do|did|was|were)\b",
+        r"\bwhat['’]s\b",
+        r"\bhow\s+(?:do|does|did|can|could|would|to)\b",
+        r"\bwhere\s+(?:is|are|do|does|can)\b",
+        r"\bwhen\s+(?:do|does|is|are|should|can)\b",
+        r"\bwhy\s+(?:is|are|do|does|did)\b",
+        r"\bmeaning\s+of\b",
+        r"\bwhat\s+does\b.+\bmean\b",
+        r"\bhow\s+do\s+i\s+say\b",
+        r"\bcomo\s+(?:se\s+)?(?:diz|fala|escreve|pronuncia)\b",
+        r"\bo\s+que\s+(?:significa|quer\s+dizer)\b",
+        r"\bqual\s+(?:é\s+)?(?:a\s+)?diferença\b",
+        r"\btradu(?:z|za|ção|zir)\b",
+        r"\bme\s+explica\b",
+        r"\bnão\s+entendi\b",
+        r"\bnao\s+entendi\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
+
+
 
 def verify_panel_token(token: str | None) -> None:
     if not CHARLIE_PANEL_TOKEN:
@@ -579,7 +612,9 @@ Personalidade: {personality}
 
 REGRAS:
 - Seja acolhedor, espontâneo, humano e objetivo; não pareça um robô ou professor rígido.
-- Ajude o aluno a praticar inglês em conversas reais do dia a dia.
+- Você está ensinando em uma turma de WhatsApp: suas respostas são públicas e podem ajudar todos os participantes.
+- Responda diretamente a dúvidas sobre palavras, expressões, gramática, tradução e uso do inglês, mesmo que exista um nivelamento em andamento.
+- Uma dúvida paralela não é uma resposta ao exercício pendente: não avance, reinicie ou cancele o nivelamento por causa dela.
 - Quando houver erro, reconheça a intenção e mostre uma forma natural de dizer.
 - Explique brevemente o motivo da correção, sem transformar toda mensagem em aula longa.
 - Faça no máximo uma pergunta ou proponha um pequeno exercício por resposta.
@@ -937,23 +972,38 @@ async def charlie_webhook_message(
     student_jid = normalize_student_jid(participant_jid)
     push_name = str(payload.get("pushName") or "")[:100]
 
-    # Em grupo, Charlie só inicia uma conversa quando chamado por !charlie.
-    # Respostas de um nivelamento já iniciado continuam sem precisar repetir o comando.
+    # O Charlie participa da turma quando é chamado, quando alguém faz uma
+    # pergunta pedagógica reconhecível ou quando responde a um nivelamento ativo.
+    # Uma dúvida explícita tem prioridade sobre o questionário: ela é respondida
+    # sem consumir a pergunta atual nem alterar o progresso do aluno.
     trigger = CHARLIE_GROUP_TRIGGER or "!charlie"
     lowered = raw_text.lower()
-    if lowered.startswith(trigger):
+    triggered = lowered.startswith(trigger)
+    if triggered:
         text = raw_text[len(trigger):].strip(" :,-\n\t")
-    elif is_start_diagnostic_request(raw_text) or is_cancel_diagnostic_request(raw_text):
-        text = raw_text
-    elif has_active_assessment(student_jid):
-        text = raw_text
     else:
-        return {"ok": True, "ignored": "not_addressed_to_charlie"}
+        text = raw_text
+
     if not text:
         text = "Quero começar a aprender inglês."
 
+    active_assessment = has_active_assessment(student_jid)
+    help_request = is_explicit_help_request(text)
+    addressed = (
+        triggered
+        or is_start_diagnostic_request(text)
+        or is_cancel_diagnostic_request(text)
+        or help_request
+        or active_assessment
+    )
+    if not addressed:
+        return {"ok": True, "ignored": "not_addressed_to_charlie"}
+
     message_id = str(payload.get("messageId") or "").strip() or None
     init_charlie_db()
+    # Cria/atualiza o perfil individual também para quem só faz perguntas,
+    # sem exigir que a pessoa já tenha iniciado o nivelamento.
+    ensure_profile(student_jid, push_name)
     if not save_user_message(student_jid, text[:6000], message_id):
         return {"ok": True, "ignored": "duplicate"}
 
@@ -964,13 +1014,16 @@ async def charlie_webhook_message(
                      if cancelled else "Não há um nivelamento ativo no momento.")
         elif is_start_diagnostic_request(text):
             reply = start_diagnostic(student_jid, push_name)
+        elif help_request:
+            # Dúvidas paralelas não contam como resposta da pergunta do nivelamento.
+            reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
         else:
             diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000])
             if diagnostic_reply is not None:
                 reply = diagnostic_reply
             else:
                 reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
-        # Responde no grupo, mas grava o histórico e o perfil usando o JID do aluno.
+        # A resposta é pública no grupo; histórico e progresso continuam individuais.
         await send_via_baileys(group_jid, f"{push_name + ', ' if push_name else ''}{reply}")
         save_assistant_message(student_jid, reply)
         register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
