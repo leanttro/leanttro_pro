@@ -120,12 +120,14 @@ LEARNING_GROQ_MODEL = CHARLIE_GROQ_MODEL
 LEARNING_GROQ_API_URL = CHARLIE_GROQ_API_URL
 LEVELS = ("A1", "A2", "B1", "B2", "C1", "C2")
 QUESTIONS = [
-    {"skill":"communication", "prompt":"Let's start easy! Please introduce yourself in English. Tell me your name, where you are from, and one thing you like. Pode responder com frases simples."},
-    {"skill":"grammar_vocabulary", "prompt":"Great! Now tell me about your daily routine. What do you usually do in the morning? Try to write two or three sentences in English."},
-    {"skill":"grammar_writing", "prompt":"Let's talk about the past. What did you do yesterday or last weekend? Write a few sentences. If you don't know how, try your best!"},
-    {"skill":"grammar_vocabulary", "prompt":"Nice work! What are you going to do next weekend? Tell me about your plans in English."},
-    {"skill":"reading_comprehension", "prompt":"Read this: 'Anna missed the bus, so she called her friend and asked for a ride. She arrived at work ten minutes late.' Why was Anna late? Answer in English or Portuguese."},
-    {"skill":"communication", "prompt":"Final question! Imagine you are visiting another country. You meet someone at a café. What would you say to start a conversation? Write a short dialogue in English."},
+    {"skill":"communication", "prompt":"Let's discover your English level! 😊 First, introduce yourself in English. Tell me your name, where you are from, what you do, and one thing you enjoy. Try 2–3 sentences."},
+    {"skill":"grammar_vocabulary", "prompt":"Great! Tell me about your usual weekday. What time do you wake up, what do you do in the morning, and where do you work or study? Write 2–4 sentences."},
+    {"skill":"grammar_writing", "prompt":"Now let's talk about the past. What did you do yesterday? Mention at least two things. Try to use past-tense verbs."},
+    {"skill":"grammar_vocabulary", "prompt":"What are you planning to do next weekend? Tell me about one or two plans and why you want to do them."},
+    {"skill":"reading_comprehension", "prompt":"Read carefully: 'Anna missed the bus, so she called her friend and asked for a ride. Her friend picked her up, but heavy traffic made the journey longer. Anna arrived at work ten minutes late.' What made Anna's journey take longer after her friend picked her up? Answer in English if you can."},
+    {"skill":"communication", "prompt":"Imagine you are at a café in another country. A person is sitting nearby. Write a short conversation: greet them, ask a friendly question, and order something."},
+    {"skill":"grammar_writing", "prompt":"A friend invited you to dinner, but you cannot go. Write a short message in English explaining why and suggesting another day. Use 2–4 sentences."},
+    {"skill":"communication", "prompt":"Final challenge: Do you think learning English is important for your work or personal life? Explain your opinion and give one example. Try 3–5 sentences; use the English you know."},
 ]
 
 def _learning_connect() -> sqlite3.Connection:
@@ -185,10 +187,22 @@ def get_learning_context(jid: str) -> str:
     p = get_profile(jid)
     if not p:
         return "PERFIL PEDAGÓGICO: ainda não existe. Não invente nível nem histórico. Se fizer sentido, ofereça um nivelamento curto, sem pressionar o aluno."
+    latest_result = {}
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT result_json FROM learning_assessments WHERE jid=? AND status='completed' ORDER BY id DESC LIMIT 1", (jid,)).fetchone()
+        if row and row[0]:
+            try: latest_result = json.loads(row[0])
+            except (TypeError, json.JSONDecodeError): latest_result = {}
+    finally:
+        conn.close()
+    plan = latest_result.get("study_plan", []) if isinstance(latest_result, dict) else []
+    corrections = latest_result.get("corrections", []) if isinstance(latest_result, dict) else []
     return ("PERFIL PEDAGÓGICO PERSISTENTE (SQLite):\n"
       f"Nível estimado: {p['english_level']}; status: {p['profile_status']}; habilidades: {json.dumps(p['skill_levels'], ensure_ascii=False)}.\n"
       f"Pontos fortes: {json.dumps(p['strengths'], ensure_ascii=False)}. Prioridades: {json.dumps(p['focus_areas'], ensure_ascii=False)}.\n"
-      "Adapte exemplos e dificuldade a esse perfil. Não declare progresso novo sem avaliação.")
+      f"Plano de estudo atual: {json.dumps(plan[:3], ensure_ascii=False)}. Correções recentes: {json.dumps(corrections[:3], ensure_ascii=False)}.\n"
+      "Adapte exemplos e dificuldade a esse perfil. Retome o plano de estudos e revise erros recorrentes naturalmente. Não declare progresso novo sem evidências de novas atividades.")
 
 def _active(conn: sqlite3.Connection, jid: str):
     return conn.execute("SELECT * FROM learning_assessments WHERE jid=? AND status='in_progress' ORDER BY id DESC LIMIT 1", (jid,)).fetchone()
@@ -204,17 +218,62 @@ def start_diagnostic(jid: str, student_name: str = "") -> str:
     finally: conn.close()
 
 async def _evaluate_answers(answers: list[dict[str, str]]) -> dict[str, Any]:
+    fallback = {
+        "english_level":"não_avaliado", "level_confidence":"low", "strengths":[],
+        "focus_areas":["Tentar concluir a avaliação novamente"], "skill_levels":{},
+        "corrections":[], "study_plan":[],
+        "summary_pt":"Recebi suas respostas, mas não consegui concluir a avaliação automática."
+    }
     if not LEARNING_GROQ_API_KEY:
-        return {"english_level":"não_avaliado", "level_confidence":"low", "strengths":[], "focus_areas":["Concluir avaliação quando a IA estiver configurada"], "skill_levels":{}, "summary_pt":"Recebi suas respostas, mas não consegui concluir a avaliação automática porque a IA não está configurada."}
-    system = ("You are a careful English placement assessor aligned to CEFR A1-C2. Assess only evidence in answers; do not overestimate. Short/Portuguese answers are not proof of low ability; mark uncertainty. Return ONLY JSON: english_level (A1-C2 or não_avaliado), level_confidence (low/medium/high), strengths (Portuguese string array), focus_areas (Portuguese string array), skill_levels (object with grammar_vocabulary, writing, reading_comprehension, communication; values A1-C2 or não_avaliado), summary_pt (short Portuguese explanation). Informal estimate, not certification.")
+        fallback["summary_pt"] = "Recebi suas respostas, mas a IA não está configurada para concluir a avaliação."
+        return fallback
+    system = """You are a rigorous but encouraging English placement assessor aligned to CEFR A1-C2.
+Assess ONLY the evidence in the student's answers. Do not overestimate. Short answers, spelling mistakes, or Portuguese answers are not by themselves proof of a low level; explain uncertainty. Consider task completion, grammar, vocabulary range, sentence control, comprehension, and communicative effectiveness. The assessment is text-based: do NOT claim to have assessed pronunciation or listening.
+
+Return ONLY valid JSON with exactly these fields:
+{
+ "english_level":"A1|A2|B1|B2|C1|C2|não_avaliado",
+ "level_confidence":"low|medium|high",
+ "strengths":["..."],
+ "focus_areas":["..."],
+ "skill_levels":{"grammar_vocabulary":"A1..C2|não_avaliado","writing":"A1..C2|não_avaliado","reading_comprehension":"A1..C2|não_avaliado","communication":"A1..C2|não_avaliado"},
+ "corrections":[{"original":"exact short excerpt from student answer","improved":"natural corrected English","explanation_pt":"brief explanation in Brazilian Portuguese"}],
+ "study_plan":[{"topic":"short topic","activity":"practical activity in Brazilian Portuguese"}],
+ "summary_pt":"2-4 concise sentences in Brazilian Portuguese explaining the estimate and evidence"
+}
+
+Rules:
+- Give one overall CEFR level and separate levels by skill only when evidence supports them.
+- The reading question tests the reason Anna was late, not merely the number of minutes. Distinguish a partially correct answer from a complete one.
+- Do not penalize the student for informal but acceptable English. Prefer natural everyday phrasing in corrections.
+- Include up to 5 high-value corrections, quoting only short excerpts actually present in the answers. Never invent student mistakes.
+- Provide 3 concrete study-plan activities based on the observed gaps, suitable for the estimated level.
+- Keep strengths and focus areas specific to the actual answers. Confidence must reflect the small sample size; normally use low or medium for this short text-only test.
+- This is an informal placement estimate, not a certificate. Do not claim listening or pronunciation was tested."""
     async with httpx.AsyncClient(timeout=45) as client:
-        response = await client.post(LEARNING_GROQ_API_URL, headers={"Authorization":f"Bearer {LEARNING_GROQ_API_KEY}","Content-Type":"application/json"}, json={"model":LEARNING_GROQ_MODEL,"messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(answers,ensure_ascii=False)}],"temperature":0.1,"max_tokens":700,"response_format":{"type":"json_object"}})
-    response.raise_for_status(); result = json.loads(response.json()["choices"][0]["message"]["content"])
-    level = str(result.get("english_level","não_avaliado")).upper(); result["english_level"] = level if level in LEVELS else "não_avaliado"
-    if result.get("level_confidence") not in ("low","medium","high"): result["level_confidence"] = "low"
-    for k in ("strengths","focus_areas"):
-        if not isinstance(result.get(k),list): result[k] = []
-    if not isinstance(result.get("skill_levels"),dict): result["skill_levels"] = {}
+        response = await client.post(
+            LEARNING_GROQ_API_URL,
+            headers={"Authorization":f"Bearer {LEARNING_GROQ_API_KEY}","Content-Type":"application/json"},
+            json={"model":LEARNING_GROQ_MODEL,"messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(answers,ensure_ascii=False)}],"temperature":0.1,"max_tokens":1400,"response_format":{"type":"json_object"}}
+        )
+    response.raise_for_status()
+    result = json.loads(response.json()["choices"][0]["message"]["content"])
+    level = str(result.get("english_level","não_avaliado")).upper()
+    result["english_level"] = level if level in LEVELS else "não_avaliado"
+    if result.get("level_confidence") not in ("low","medium","high"):
+        result["level_confidence"] = "low"
+    for key in ("strengths", "focus_areas", "corrections", "study_plan"):
+        if not isinstance(result.get(key), list): result[key] = []
+    if not isinstance(result.get("skill_levels"), dict): result["skill_levels"] = {}
+    clean_skills = {}
+    for key in ("grammar_vocabulary", "writing", "reading_comprehension", "communication"):
+        value = str(result["skill_levels"].get(key, "não_avaliado")).upper()
+        clean_skills[key] = value if value in LEVELS else "não_avaliado"
+    result["skill_levels"] = clean_skills
+    result["corrections"] = [x for x in result["corrections"] if isinstance(x,dict)][:5]
+    result["study_plan"] = [x for x in result["study_plan"] if isinstance(x,dict)][:3]
+    result["strengths"] = [str(x)[:220] for x in result["strengths"][:4]]
+    result["focus_areas"] = [str(x)[:220] for x in result["focus_areas"][:5]]
     result["summary_pt"] = str(result.get("summary_pt","Avaliação concluída."))[:1200]
     return result
 
@@ -254,7 +313,31 @@ async def process_diagnostic_answer(jid: str, answer: str) -> str | None:
         conn.commit()
     finally: conn.close()
     strengths=result['strengths'][:4]; focus=result['focus_areas'][:4]
-    return ("Diagnostic complete! 🎉\n\n"+result['summary_pt']+f"\n\nSeu nível estimado: *{result['english_level']}* (confiança: {result['level_confidence']}).\nPontos fortes: {', '.join(strengths) if strengths else 'ainda precisamos observar melhor'}.\nVamos trabalhar: {', '.join(focus) if focus else 'prática geral e consolidação'}.\n\nEsse resultado é uma estimativa inicial, não uma certificação. A partir de agora vou adaptar nossas práticas ao seu perfil. 💚")
+    lines = ["Diagnostic complete! 🎉", "", result['summary_pt'], "",
+             f"📊 Nível geral estimado: *{result['english_level']}* (confiança: {result['level_confidence']}).",
+             "*Nível por habilidade:*", 
+             f"• Gramática e vocabulário: {result['skill_levels'].get('grammar_vocabulary','não_avaliado')}",
+             f"• Escrita: {result['skill_levels'].get('writing','não_avaliado')}",
+             f"• Leitura: {result['skill_levels'].get('reading_comprehension','não_avaliado')}",
+             f"• Comunicação por texto: {result['skill_levels'].get('communication','não_avaliado')}", "",
+             "*Pontos fortes:* " + (', '.join(strengths) if strengths else 'vamos observar melhor nas próximas práticas.'),
+             "*Prioridades:* " + (', '.join(focus) if focus else 'prática geral e consolidação.')]
+    if result.get('corrections'):
+        lines.extend(["", "*Algumas correções importantes:"])
+        for item in result['corrections'][:4]:
+            original = str(item.get('original','')).strip()
+            improved = str(item.get('improved','')).strip()
+            explanation = str(item.get('explanation_pt','')).strip()
+            if original and improved:
+                lines.append(f"• _{original}_ → *{improved}*" + (f" ({explanation})" if explanation else ""))
+    if result.get('study_plan'):
+        lines.extend(["", "*Seu começo de plano de estudos:"])
+        for item in result['study_plan'][:3]:
+            topic = str(item.get('topic','Prática')).strip()
+            activity = str(item.get('activity','')).strip()
+            if activity: lines.append(f"• *{topic}:* {activity}")
+    lines.extend(["", "Essa é uma estimativa inicial baseada em respostas por texto, não uma certificação. Ainda não avaliamos pronúncia nem compreensão oral. Vou usar esse resultado para adaptar nossas próximas atividades. 💚"])
+    return "\n".join(lines)
 
 def cancel_diagnostic(jid: str) -> bool:
     conn=_learning_connect()
