@@ -490,6 +490,19 @@ def has_active_assessment(jid: str) -> bool:
         conn.close()
 
 
+def has_active_lesson(jid: str) -> bool:
+    """Indica se o aluno tem uma microaula aguardando interação no privado."""
+    conn = _learning_connect()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM learning_lessons WHERE jid=? AND status IN ('sent','in_progress') ORDER BY id DESC LIMIT 1",
+            (jid,),
+        ).fetchone()
+        return bool(row)
+    finally:
+        conn.close()
+
+
 @router.get("/charlie/api/groups")
 async def charlie_groups_list(
     x_charlie_panel_token: str | None = Header(default=None),
@@ -929,7 +942,7 @@ async def charlie_start_personal_lesson(phone: str) -> dict[str, Any]:
         topic = str((profile.get("focus_areas") or ["Prática personalizada"])[0])[:180]
         conn = get_charlie_db()
         try:
-            conn.execute("INSERT INTO learning_lessons(jid, topic, lesson_text, status) VALUES(?,?,?,'sent')", (jid, topic, lesson[:12000]))
+            conn.execute("INSERT INTO learning_lessons(jid, topic, lesson_text, status) VALUES(?,?,?,'in_progress')", (jid, topic, lesson[:12000]))
             conn.commit()
         finally:
             conn.close()
@@ -946,7 +959,7 @@ async def charlie_webhook_message(
     payload: dict[str, Any],
     x_charlie_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Recebe mensagens de grupos cadastrados, mantendo um perfil por participante."""
+    """Processa mensagens das turmas e respostas a microaulas individuais."""
     if not CHARLIE_ENABLED:
         return {"ok": True, "ignored": "charlie_disabled"}
     if not CHARLIE_WEBHOOK_TOKEN:
@@ -956,38 +969,48 @@ async def charlie_webhook_message(
     if payload.get("fromMe"):
         return {"ok": True, "ignored": "outgoing_message"}
 
-    group_jid = str(payload.get("groupJid") or payload.get("remoteJid") or "").strip()
-    participant_jid = str(payload.get("participantJid") or "").strip()
-    if not group_jid.endswith("@g.us"):
-        return {"ok": True, "ignored": "not_group"}
-    if not participant_jid or "@" not in participant_jid:
-        return {"ok": True, "ignored": "participant_not_resolved"}
-    group = get_active_group(group_jid)
-    if not group:
-        return {"ok": True, "ignored": "group_not_enabled"}
-
+    remote_jid = str(payload.get("remoteJid") or payload.get("groupJid") or "").strip()
+    # O relay do Baileys pode informar o telefone resolvido separadamente.
+    participant_jid = str(
+        payload.get("participantJid") or payload.get("phoneJid") or ""
+    ).strip()
     raw_text = str(payload.get("text") or "").strip()
     if not raw_text:
         return {"ok": True, "ignored": "not_text"}
-    student_jid = normalize_student_jid(participant_jid)
-    push_name = str(payload.get("pushName") or "")[:100]
 
-    # O Charlie participa da turma quando é chamado, quando alguém faz uma
-    # pergunta pedagógica reconhecível ou quando responde a um nivelamento ativo.
-    # Uma dúvida explícita tem prioridade sobre o questionário: ela é respondida
-    # sem consumir a pergunta atual nem alterar o progresso do aluno.
+    is_group = remote_jid.endswith("@g.us")
+    if is_group:
+        group_jid = remote_jid
+        if not participant_jid or "@" not in participant_jid:
+            return {"ok": True, "ignored": "participant_not_resolved"}
+        group = get_active_group(group_jid)
+        if not group:
+            return {"ok": True, "ignored": "group_not_enabled"}
+        student_jid = normalize_student_jid(participant_jid)
+        destination_jid = group_jid
+    else:
+        # No privado, remoteJid é o próprio aluno; aceita também @lid quando
+        # o Baileys fornecer phoneJid para resolver o número real.
+        if not (remote_jid.endswith("@s.whatsapp.net") or remote_jid.endswith("@lid")):
+            return {"ok": True, "ignored": "unsupported_chat"}
+        student_jid = normalize_student_jid(participant_jid or remote_jid)
+        destination_jid = student_jid
+        group = None
+        group_jid = ""
+
+    if not student_jid:
+        return {"ok": True, "ignored": "student_not_resolved"}
+
+    push_name = str(payload.get("pushName") or "")[:100]
     trigger = CHARLIE_GROUP_TRIGGER or "!charlie"
     lowered = raw_text.lower()
-    triggered = lowered.startswith(trigger)
-    if triggered:
-        text = raw_text[len(trigger):].strip(" :,-\n\t")
-    else:
-        text = raw_text
-
+    triggered = is_group and lowered.startswith(trigger)
+    text = raw_text[len(trigger):].strip(" :,-\n\t") if triggered else raw_text
     if not text:
         text = "Quero começar a aprender inglês."
 
     active_assessment = has_active_assessment(student_jid)
+    active_lesson = (not is_group) and has_active_lesson(student_jid)
     help_request = is_explicit_help_request(text)
     addressed = (
         triggered
@@ -995,14 +1018,13 @@ async def charlie_webhook_message(
         or is_cancel_diagnostic_request(text)
         or help_request
         or active_assessment
+        or active_lesson
     )
     if not addressed:
         return {"ok": True, "ignored": "not_addressed_to_charlie"}
 
     message_id = str(payload.get("messageId") or "").strip() or None
     init_charlie_db()
-    # Cria/atualiza o perfil individual também para quem só faz perguntas,
-    # sem exigir que a pessoa já tenha iniciado o nivelamento.
     ensure_profile(student_jid, push_name)
     if not save_user_message(student_jid, text[:6000], message_id):
         return {"ok": True, "ignored": "duplicate"}
@@ -1015,19 +1037,27 @@ async def charlie_webhook_message(
         elif is_start_diagnostic_request(text):
             reply = start_diagnostic(student_jid, push_name)
         elif help_request:
-            # Dúvidas paralelas não contam como resposta da pergunta do nivelamento.
+            # Dúvidas espontâneas são respondidas sem consumir o exercício pendente.
+            reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
+        elif active_assessment:
+            diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000])
+            reply = diagnostic_reply if diagnostic_reply is not None else await generate_reply(
+                jid=student_jid, user_text=text[:6000], push_name=push_name
+            )
+        elif active_lesson:
+            # A aula enviada pelo painel continua no privado: a resposta do aluno
+            # entra no histórico individual e Charlie corrige/propõe a próxima etapa.
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
         else:
-            diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000])
-            if diagnostic_reply is not None:
-                reply = diagnostic_reply
-            else:
-                reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
-        # A resposta é pública no grupo; histórico e progresso continuam individuais.
-        await send_via_baileys(group_jid, f"{push_name + ', ' if push_name else ''}{reply}")
+            reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
+
+        await send_via_baileys(destination_jid, reply if not is_group else f"{push_name + ', ' if push_name else ''}{reply}")
         save_assistant_message(student_jid, reply)
-        register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
-        return {"ok": True, "replied": True, "student": student_jid, "group": group_jid}
+        if is_group:
+            register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
+            return {"ok": True, "replied": True, "student": student_jid, "group": group_jid}
+        register_event("private_lesson_replied", f"Aula privada | aluno final {re.sub(r'\D', '', student_jid) [-4:]}")
+        return {"ok": True, "replied": True, "student": student_jid, "private": True}
     except Exception as exc:
         register_event("message_error", str(exc))
         raise HTTPException(status_code=502, detail=f"Falha ao processar mensagem do Charlie: {str(exc)[:400]}")
