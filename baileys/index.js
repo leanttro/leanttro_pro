@@ -37,6 +37,12 @@ const app = express()
 app.use(cors())
 app.use(express.json({ limit: '50mb' }))
 
+// Charlie's English: relay opcional e independente. Sem estas duas variáveis,
+// o fluxo do Baileys/Prospector permanece exatamente como antes.
+const CHARLIE_WEBHOOK_URL = (process.env.CHARLIE_WEBHOOK_URL || '').trim()
+const CHARLIE_WEBHOOK_TOKEN = (process.env.CHARLIE_WEBHOOK_TOKEN || '').trim()
+
+
 const httpServer = createServer(app)
 const io = new Server(httpServer, { 
     cors: { origin: '*', methods: ["GET", "POST"] } 
@@ -213,6 +219,7 @@ function agendarReconexao(ms) {
     if (timerReconexao) return
     timerReconexao = setTimeout(() => { timerReconexao = null; connectToWhatsApp() }, ms)
 }
+
 function reiniciarSocket(motivo) {
     console.log(`♻️ Reiniciando socket (${motivo})...`)
     const antigo = currentSock
@@ -282,7 +289,7 @@ async function _conectar() {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
-    
+
     const sock = makeWASocket({
         ...(version ? { version } : {}),
         auth: state,
@@ -316,7 +323,7 @@ async function _conectar() {
     sock.ev.on('connection.update', async (update) => {
         if (sock !== currentSock) return   // socket antigo (apos logout/troca de numero)
         const { connection, lastDisconnect, qr } = update
-        
+
         if (qr) {
             lastQR = qr  // ← salva para a rota /qrcode
             console.log('\n👇 QR disponível em: http://localhost:3000/qrcode')
@@ -516,12 +523,13 @@ async function _conectar() {
         if (!fromMe && text) {
             // ── Envia para a IA do Prospector ──────────────────────────────────
             const usuarioId = parseInt(process.env.USUARIO_ID || '1')
+            // phoneJid fica FORA do try para que o bloco do Charlie também enxergue a variável
+            let phoneJid = null
             try {
                 // Resolve @lid para número real (@s.whatsapp.net).
                 // Fontes, em ordem: campos da própria mensagem (senderPn/participantPn) → mapa local.
                 // OBS: sock.onWhatsApp() NÃO resolve LID (só aceita número), por isso não é usado.
                 const ehLid = remoteJid.endsWith('@lid')
-                let phoneJid = null
                 if (ehLid) {
                     let viaRepo = null
                     try { viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid) } catch (e) {}
@@ -547,6 +555,28 @@ async function _conectar() {
                 console.log(`📨 Webhook enviado para IA (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
             } catch (e) {
                 console.error('Erro ao chamar webhook IA:', e.message)
+            }
+
+            // ── Cópia independente para o Charlie (opt-in por variáveis de ambiente) ──
+            // Não substitui, intercepta ou altera o webhook original do Prospector.
+            if (CHARLIE_WEBHOOK_URL && CHARLIE_WEBHOOK_TOKEN) {
+                try {
+                    await axios.post(CHARLIE_WEBHOOK_URL, {
+                        remoteJid,
+                        phoneJid,
+                        pushName,
+                        text,
+                        fromMe: false,
+                        messageId: msg.key.id || null
+                    }, {
+                        timeout: 8000,
+                        headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
+                    })
+                    console.log('📚 Mensagem encaminhada ao Charlie.')
+                } catch (e) {
+                    // Falha do Charlie não deve interromper o Prospector nem o Typebot.
+                    console.error('Erro ao encaminhar mensagem ao Charlie:', e.response?.status || e.message)
+                }
             }
 
             // ── Typebot (só roda se TYPEBOT_URL estiver configurado E USAR_TYPEBOT=true) ──
@@ -585,7 +615,7 @@ io.on('connection', (socket) => {
     if (lastQR) {
         QRCode.toDataURL(lastQR).then(url => socket.emit('qr_code', { qr: url })).catch(() => {})
     }
-    
+
     socket.on('enviar_resposta', async (data) => {
         if (!sockGlobal || !data.jid) return
         try {
