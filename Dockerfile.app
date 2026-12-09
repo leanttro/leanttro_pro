@@ -8,6 +8,8 @@ WORKDIR /app
 COPY api/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY api/app.py .
+COPY api/charlie.py .
+COPY api/templates/ ./templates/
 COPY frontend/ /usr/share/nginx/html/
 COPY frontend/nginx.app.conf /etc/nginx/conf.d/default.conf
 COPY start.sh /start.sh
