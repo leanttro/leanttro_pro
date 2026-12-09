@@ -4,6 +4,6 @@ WORKDIR /app
 COPY baileys/package.json .
 RUN npm install --omit=dev
 COPY baileys/ .
-RUN mkdir -p /app/auth_info_final
+RUN mkdir -p /app/auth_info_final /app/auth_charlie
 EXPOSE 3000
 CMD ["node", "index.js"]
