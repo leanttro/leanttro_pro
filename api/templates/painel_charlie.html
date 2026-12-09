@@ -1,52 +1,42 @@
 <!doctype html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#10251f">
-  <title>Charlie's English</title>
-  <style>
-    :root{color-scheme:dark;--bg:#0d1714;--panel:#14231e;--panel2:#1b3028;--line:#294438;--text:#f2f7f3;--muted:#9db3a6;--green:#4cce91;--amber:#e8bd69}
-    *{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 85% 0%,#1c3c2e 0,transparent 32%),var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}
-    .wrap{width:min(1120px,calc(100% - 36px));margin:auto;padding:38px 0 60px}.top{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:44px}.brand{display:flex;align-items:center;gap:13px}.mark{width:46px;height:46px;border-radius:15px;background:linear-gradient(145deg,#65e3a5,#18875a);display:grid;place-items:center;color:#092016;font-size:23px;font-weight:900}.brand strong{display:block;font-size:16px;letter-spacing:.08em}.brand span{font-size:12px;color:var(--muted)}.tag{border:1px solid var(--line);border-radius:99px;padding:7px 12px;color:var(--muted);font-size:12px}
-    .hero{max-width:760px;margin-bottom:32px}.eyebrow{color:var(--green);font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}.hero h1{font-size:clamp(34px,6vw,58px);line-height:1.04;letter-spacing:-.045em;margin:12px 0 16px}.hero p{color:var(--muted);font-size:17px;max-width:650px;margin:0}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.card{background:linear-gradient(150deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:18px;padding:20px;min-height:142px}.card .label{color:var(--muted);font-size:12px}.card .value{font-size:19px;font-weight:750;margin:9px 0 4px}.card p{margin:0;color:var(--muted);font-size:13px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--amber);margin-right:7px}.dot.ok{background:var(--green)}
-    .next{margin-top:22px;padding:24px;border:1px solid var(--line);border-radius:18px;background:#111f19}.next h2{font-size:18px;margin:0 0 8px}.next p{margin:0;color:var(--muted)}.foot{margin-top:34px;color:#71877a;font-size:12px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
-    @media(max-width:760px){.wrap{padding-top:24px}.top{margin-bottom:36px}.grid{grid-template-columns:1fr}.card{min-height:unset}.hero p{font-size:15px}}
-  </style>
-</head>
-<body>
-  <main class="wrap">
-    <header class="top"><div class="brand"><div class="mark">C</div><div><strong>CHARLIE'S ENGLISH</strong><span>Your team. Your Charlie. Your journey.</span></div></div><div class="tag">Ambiente de desenvolvimento</div></header>
-    <section class="hero"><div class="eyebrow">Seu espaço de aprendizagem</div><h1>O inglês vai entrar na sua rotina.</h1><p>Estamos preparando seu companheiro de estudos: conversas, missões e evolução individual, começando por uma experiência pessoal e construída por etapas.</p></section>
-    <section class="grid" aria-label="Status do sistema">
-      <article class="card"><div class="label">MÓDULO</div><div class="value"><span class="dot ok"></span><span id="module">Verificando</span></div><p>Backend independente do Prospector.</p></article>
-      <article class="card"><div class="label">BANCO DE DADOS</div><div class="value"><span class="dot" id="db-dot"></span><span id="database">Verificando</span></div><p>Arquivo SQLite exclusivo do Charlie.</p></article>
-      <article class="card"><div class="label">SERVIÇOS COMPARTILHADOS</div><div class="value" id="services">Verificando</div><p id="services-detail">Redis e Baileys serão utilizados sem compartilhar regras de negócio.</p></article>
-    </section>
-    <section class="next"><h2>Primeira etapa: Charlie pessoal</h2><p>Esta é a fundação inicial. A próxima entrega será ativar a experiência de conversa e aprendizagem, preservando a separação do Prospector e a possibilidade de migrar o Charlie para uma infraestrutura própria.</p></section>
-    <footer class="foot"><span>Charlie's English · Construído por etapas</span><span id="updated">Status ainda não consultado</span></footer>
-  </main>
-  <script>
-    async function loadStatus(){
-      try{
-        const r=await fetch('/api/charlie/api/status',{cache:'no-store'});
-        if(!r.ok)throw new Error('HTTP '+r.status);
-        const d=await r.json();
-        document.getElementById('module').textContent=d.module==='online'?'Online':'Indisponível';
-        document.getElementById('database').textContent=d.database==='ready'?'Pronto':'Indisponível';
-        document.getElementById('db-dot').classList.toggle('ok',d.database==='ready');
-        const all=d.redis==='connected'&&d.baileys==='connected';
-        document.getElementById('services').textContent=all?'Conectados':'Conexão parcial';
-        document.getElementById('services-detail').textContent='Redis: '+(d.redis==='connected'?'conectado':'não disponível')+' · Baileys: '+(d.baileys==='connected'?'conectado':'não disponível');
-        document.getElementById('updated').textContent='Atualizado agora';
-      }catch(e){
-        document.getElementById('module').textContent='Não foi possível consultar';
-        document.getElementById('database').textContent='Não verificado';
-        document.getElementById('services').textContent='Não verificados';
-        document.getElementById('updated').textContent='Falha ao consultar status';
-      }
-    }
-    loadStatus();
-  </script>
-</body>
-</html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Charlie's English · Painel</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1714;--panel:#14231e;--panel2:#1b3028;--line:#294438;--text:#f2f7f3;--muted:#9db3a6;--green:#62d99b;--amber:#e8bd69}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 85% 0%,#1c3c2e 0,transparent 32%),var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,sans-serif}.wrap{width:min(1180px,calc(100% - 32px));margin:auto;padding:28px 0 60px}
+header{display:flex;justify-content:space-between;align-items:center;gap:15px;margin-bottom:30px}.brand{display:flex;align-items:center;gap:12px}.mark{width:44px;height:44px;border-radius:14px;background:linear-gradient(145deg,#65e3a5,#18875a);display:grid;place-items:center;color:#092016;font-size:22px;font-weight:900}.brand strong{display:block;letter-spacing:.08em}.muted,.sub{color:var(--muted)}.tag,.pill{border:1px solid var(--line);border-radius:99px;padding:6px 11px;color:var(--muted);font-size:12px}
+h1{font-size:clamp(28px,5vw,42px);margin:8px 0}.intro{color:var(--muted);max-width:700px;margin:0 0 24px}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:22px 0}.card,.section{background:linear-gradient(150deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:18px}.statlabel{font-size:12px;color:var(--muted)}.stat{font-size:27px;font-weight:800;margin-top:4px}
+.layout{display:grid;grid-template-columns:1.15fr .85fr;gap:16px}.section h2{font-size:18px;margin:0 0 14px}.student{padding:14px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:12px;align-items:center}.student:first-of-type{border-top:0}.student strong{display:block}.actions{display:flex;gap:8px;flex-wrap:wrap}button{border:0;border-radius:9px;padding:9px 12px;background:var(--green);color:#092016;font-weight:750;cursor:pointer}button.secondary{background:#263d33;color:var(--text);border:1px solid var(--line)}button:disabled{opacity:.5;cursor:wait}.empty{color:var(--muted);padding:18px 0}.history-item{border-top:1px solid var(--line);padding:12px 0}.history-item:first-of-type{border-top:0}.level{color:var(--green);font-weight:800}.detail{margin-top:14px;background:#101d18;border:1px solid var(--line);border-radius:12px;padding:14px;white-space:pre-wrap}.bar{height:7px;background:#263d33;border-radius:9px;overflow:hidden;margin-top:7px}.bar span{display:block;height:100%;background:var(--green)}.error{color:#ffb08f}.footer{color:#71877a;font-size:12px;margin-top:22px}
+@media(max-width:780px){.stats{grid-template-columns:repeat(2,1fr)}.layout{grid-template-columns:1fr}.student{align-items:flex-start;flex-direction:column}header{align-items:flex-start;flex-direction:column}}
+</style></head>
+<body><main class="wrap">
+<header><div class="brand"><div class="mark">C</div><div><strong>CHARLIE'S ENGLISH</strong><div class="muted" style="font-size:12px">Painel pedagógico</div></div></div><div class="tag" id="status">Conectando...</div></header>
+<h1>Acompanhe a evolução dos alunos.</h1><p class="intro">Consulte nivelamentos, habilidades, prioridades e histórico. Você também pode iniciar uma aula personalizada diretamente pelo WhatsApp.</p>
+<section class="stats">
+<div class="card"><div class="statlabel">ALUNOS</div><div class="stat" id="nStudents">—</div></div>
+<div class="card"><div class="statlabel">NIVELAMENTOS CONCLUÍDOS</div><div class="stat" id="nAssessments">—</div></div>
+<div class="card"><div class="statlabel">EM AVALIAÇÃO</div><div class="stat" id="nActive">—</div></div>
+<div class="card"><div class="statlabel">ALUNOS A1</div><div class="stat" id="nA1">—</div></div>
+</section>
+<div class="layout"><section class="section"><h2>Alunos</h2><div id="students" class="empty">Carregando alunos...</div><div id="studentDetail"></div></section>
+<section class="section"><h2>Histórico recente de nivelamentos</h2><div id="history" class="empty">Carregando histórico...</div></section></div>
+<div class="footer">Charlie’s English · Dados pedagógicos armazenados no SQLite do Charlie. Atualize a página para consultar novos resultados.</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);let data=null;
+function safe(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+async function load(){try{
+ const [st,learning]=await Promise.all([fetch('/charlie/api/status',{cache:'no-store'}),fetch('/charlie/api/learning',{cache:'no-store'})]);
+ if(!st.ok||!learning.ok)throw new Error('API indisponível');const status=await st.json();data=await learning.json();
+ $('status').textContent=status.module==='online'&&status.database==='ready'?'Charlie online · Banco pronto':'Verificar conexão';
+ $('nStudents').textContent=data.summary.students;$('nAssessments').textContent=data.summary.assessments;$('nActive').textContent=data.summary.in_progress;$('nA1').textContent=data.summary.levels.A1||0;
+ renderStudents();renderHistory();
+ }catch(e){$('status').textContent='Falha ao carregar';$('students').innerHTML='<p class="error">Não foi possível carregar os dados. '+safe(e.message)+'</p>'}}
+function renderStudents(){const el=$('students');if(!data.students.length){el.innerHTML='<div class="empty">Ainda não há alunos avaliados. Quando alguém concluir o nivelamento pelo WhatsApp, aparecerá aqui.</div>';return}
+ el.innerHTML=data.students.map(s=>`<div class="student"><div><strong>${safe(s.student_name||'Aluno')}</strong><div class="sub">${safe(s.phone)} · <span class="level">${safe(s.english_level||'Não avaliado')}</span> · ${safe(s.assessment_count)} avaliação(ões)</div><div class="sub">Prioridades: ${safe((s.focus_areas||[]).slice(0,2).join(', ')||'Aguardando diagnóstico')}</div></div><div class="actions"><button class="secondary" onclick="details('${safe(s.phone)}')">Ver perfil</button><button onclick="lesson('${safe(s.phone)}',this)">Iniciar aula</button></div></div>`).join('')}
+function renderHistory(){const el=$('history');if(!data.assessments.length){el.innerHTML='<div class="empty">Nenhum nivelamento registrado ainda.</div>';return}
+ el.innerHTML=data.assessments.map(a=>`<div class="history-item"><strong>${safe(a.result?.english_level||a.status)}</strong><div class="sub">${safe(a.jid)} · ${safe(a.completed_at||a.created_at||'')}</div><div class="sub">${safe(a.result?.summary_pt||'Avaliação em andamento')}</div></div>`).join('')}
+async function details(phone){const el=$('studentDetail');el.innerHTML='<div class="detail">Carregando perfil...</div>';try{const r=await fetch('/charlie/api/student/'+encodeURIComponent(phone));if(!r.ok)throw new Error('Aluno não encontrado');const d=await r.json(),p=d.profile;el.innerHTML=`<div class="detail"><strong>${safe(p.student_name||'Aluno')} · ${safe(p.english_level)}</strong>\nConfiança: ${safe(p.level_confidence)}\nHabilidades: ${safe(JSON.stringify(p.skill_levels||{}))}\nPontos fortes: ${safe((p.strengths||[]).join('; '))}\nPrioridades: ${safe((p.focus_areas||[]).join('; '))}\n\n<strong>Histórico (${d.assessments.length})</strong>\n${d.assessments.map(a=>'• '+safe(a.created_at)+' — '+safe(a.result?.english_level||a.status)+' — '+safe(a.result?.summary_pt||'')).join('\n\n')}</div>`}catch(e){el.innerHTML='<div class="detail error">'+safe(e.message)+'</div>'}}
+async function lesson(phone,btn){if(!confirm('Enviar uma aula personalizada para este aluno pelo WhatsApp?'))return;btn.disabled=true;btn.textContent='Enviando...';try{const r=await fetch('/charlie/api/student/'+encodeURIComponent(phone)+'/lesson',{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Falha ao enviar');alert('Aula enviada pelo WhatsApp!')}catch(e){alert(e.message)}finally{btn.disabled=false;btn.textContent='Iniciar aula'}}
+load();
+</script></body></html>
