@@ -472,6 +472,12 @@ async function _conectar() {
         const idUnico = msg.key.id
 
         if (idUnico) {
+            // Guarda mensagens recebidas para permitir respostas citadas no WhatsApp.
+            msgStore.set(idUnico, msg)
+            if (msgStore.size > 1000) {
+                msgStore.delete(msgStore.keys().next().value)
+            }
+
             if (idsProcessados.has(idUnico)) return
             idsProcessados.add(idUnico)
             if (idsProcessados.size > 2000) idsProcessados.delete(idsProcessados.values().next().value)
@@ -1103,7 +1109,7 @@ app.post('/disparar', async (req, res) => {
 
 app.post('/ia-responder', async (req, res) => {
     try {
-        const { number, message } = req.body
+        const { number, message, quotedMessageId } = req.body
 
         if (!sockGlobal) {
             return res.status(503).json({ error: "WhatsApp não conectado." })
@@ -1120,7 +1126,24 @@ app.post('/ia-responder', async (req, res) => {
         await sockGlobal.sendPresenceUpdate('composing', jid)
         await new Promise(r => setTimeout(r, 1200))
 
-        await sockGlobal.sendMessage(jid, { text: message })
+        const storedQuotedMessage = quotedMessageId
+            ? msgStore.get(String(quotedMessageId))
+            : null
+
+        // Em conversas privadas com LID, a resposta pode sair pelo PN resolvido.
+        // Ajusta o remoteJid da citação para o destino efetivo quando necessário.
+        const quotedMessage = storedQuotedMessage
+            ? {
+                ...storedQuotedMessage,
+                key: { ...storedQuotedMessage.key, remoteJid: jid }
+            }
+            : null
+
+        await sockGlobal.sendMessage(
+            jid,
+            { text: message },
+            quotedMessage ? { quoted: quotedMessage } : undefined
+        )
 
         io.emit('nova_mensagem', {
             remoteJid: jid,
