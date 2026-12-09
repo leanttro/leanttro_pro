@@ -227,8 +227,8 @@ async def _evaluate_answers(answers: list[dict[str, str]]) -> dict[str, Any]:
     if not LEARNING_GROQ_API_KEY:
         fallback["summary_pt"] = "Recebi suas respostas, mas a IA não está configurada para concluir a avaliação."
         return fallback
-    system = """You are a rigorous but encouraging English placement assessor aligned to CEFR A1-C2.
-Assess ONLY the evidence in the student's answers. Do not overestimate. Short answers, spelling mistakes, or Portuguese answers are not by themselves proof of a low level; explain uncertainty. Consider task completion, grammar, vocabulary range, sentence control, comprehension, and communicative effectiveness. The assessment is text-based: do NOT claim to have assessed pronunciation or listening.
+    system = """You are a rigorous, encouraging English placement assessor aligned to CEFR A1-C2.
+Assess ONLY the answers supplied in this assessment. The input contains each exact question, answer, and skill. Never use answers from earlier assessments or invent examples attributed to the student.
 
 Return ONLY valid JSON with exactly these fields:
 {
@@ -237,24 +237,28 @@ Return ONLY valid JSON with exactly these fields:
  "strengths":["..."],
  "focus_areas":["..."],
  "skill_levels":{"grammar_vocabulary":"A1..C2|não_avaliado","writing":"A1..C2|não_avaliado","reading_comprehension":"A1..C2|não_avaliado","communication":"A1..C2|não_avaliado"},
- "corrections":[{"original":"exact short excerpt from student answer","improved":"natural corrected English","explanation_pt":"brief explanation in Brazilian Portuguese"}],
+ "corrections":[{"answer_index":0,"original":"exact contiguous excerpt copied from that answer","improved":"correct and natural English","explanation_pt":"brief explanation in Brazilian Portuguese","issue_type":"grammar|vocabulary|spelling|possible_typo|naturalness|task_completion"}],
  "study_plan":[{"topic":"short topic","activity":"practical activity in Brazilian Portuguese"}],
- "summary_pt":"2-4 concise sentences in Brazilian Portuguese explaining the estimate and evidence"
+ "summary_pt":"2-4 concise sentences in Brazilian Portuguese"
 }
 
-Rules:
-- Give one overall CEFR level and separate levels by skill only when evidence supports them.
-- The reading question tests the reason Anna was late, not merely the number of minutes. Distinguish a partially correct answer from a complete one.
-- Do not penalize the student for informal but acceptable English. Prefer natural everyday phrasing in corrections.
-- Include up to 5 high-value corrections, quoting only short excerpts actually present in the answers. Never invent student mistakes.
-- Provide 3 concrete study-plan activities based on the observed gaps, suitable for the estimated level.
-- Keep strengths and focus areas specific to the actual answers. Confidence must reflect the small sample size; normally use low or medium for this short text-only test.
-- This is an informal placement estimate, not a certificate. Do not claim listening or pronunciation was tested."""
+Assessment rules:
+- Review EVERY answer individually, not just a few selected examples. Return every meaningful, teachable error or unnatural expression, including errors in the final answer. Aim to cover all distinct issues; do not stop at five. Avoid duplicating the same correction.
+- For each correction, original MUST be an exact, contiguous excerpt copied character-for-character from one student's answer. answer_index is zero-based and must identify that answer in the input. Never quote a phrase the student did not write. If no exact excerpt supports a correction, omit it.
+- Correct spelling, capitalization, articles, prepositions, verb forms, word choice, sentence structure, punctuation when meaningful, and unnatural phrasing. Give a natural corrected version, preserving the student's intended meaning.
+- Distinguish likely typing/autocorrect slips from demonstrated language gaps. Mark ambiguous forms such as abbreviations or obvious keyboard slips as possible_typo and explain that they may be typing errors; do NOT treat them as certain evidence of poor English. Do not silently assume what an unclear word means.
+- Also identify when an answer does not fully address the question (for example, giving a duration instead of the cause, or not following a requested sentence count). Do not invent a grammar error to compensate. For task completion, quote the exact answer and explain what information is missing.
+- A correct but less natural sentence may receive a naturalness suggestion, clearly labeled as optional rather than a strict error.
+- The reading question tests the reason Anna was late, not merely the number of minutes. Distinguish partially correct from complete comprehension.
+- Be fair with short answers, Portuguese answers, and small samples. Do not overestimate. Normally use low or medium confidence for this short text-only assessment.
+- Give separate skill levels only where evidence supports them. Do not claim listening or pronunciation was assessed.
+- Provide 3 concrete study activities based on the actual gaps and estimated level.
+- This is an informal text-based estimate, not a certificate."""
     async with httpx.AsyncClient(timeout=45) as client:
         response = await client.post(
             LEARNING_GROQ_API_URL,
             headers={"Authorization":f"Bearer {LEARNING_GROQ_API_KEY}","Content-Type":"application/json"},
-            json={"model":LEARNING_GROQ_MODEL,"messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(answers,ensure_ascii=False)}],"temperature":0.1,"max_tokens":1400,"response_format":{"type":"json_object"}}
+            json={"model":LEARNING_GROQ_MODEL,"messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(answers,ensure_ascii=False)}],"temperature":0.1,"max_tokens":3200,"response_format":{"type":"json_object"}}
         )
     response.raise_for_status()
     result = json.loads(response.json()["choices"][0]["message"]["content"])
@@ -270,7 +274,31 @@ Rules:
         value = str(result["skill_levels"].get(key, "não_avaliado")).upper()
         clean_skills[key] = value if value in LEVELS else "não_avaliado"
     result["skill_levels"] = clean_skills
-    result["corrections"] = [x for x in result["corrections"] if isinstance(x,dict)][:5]
+    # Keep only corrections that quote an exact excerpt from the corresponding
+    # answer in THIS assessment. This prevents fabricated/old examples.
+    verified_corrections = []
+    for item in result["corrections"]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            answer_index = int(item.get("answer_index", -1))
+        except (TypeError, ValueError):
+            continue
+        original = str(item.get("original", "")).strip()
+        improved = str(item.get("improved", "")).strip()
+        if not (0 <= answer_index < len(answers)) or not original or not improved:
+            continue
+        source_answer = str(answers[answer_index].get("answer", ""))
+        if original not in source_answer:
+            continue
+        verified_corrections.append({
+            "answer_index": answer_index,
+            "original": original[:300],
+            "improved": improved[:400],
+            "explanation_pt": str(item.get("explanation_pt", ""))[:500],
+            "issue_type": str(item.get("issue_type", "grammar"))[:40],
+        })
+    result["corrections"] = verified_corrections[:24]
     result["study_plan"] = [x for x in result["study_plan"] if isinstance(x,dict)][:3]
     result["strengths"] = [str(x)[:220] for x in result["strengths"][:4]]
     result["focus_areas"] = [str(x)[:220] for x in result["focus_areas"][:5]]
@@ -323,20 +351,24 @@ async def process_diagnostic_answer(jid: str, answer: str) -> str | None:
              "*Pontos fortes:* " + (', '.join(strengths) if strengths else 'vamos observar melhor nas próximas práticas.'),
              "*Prioridades:* " + (', '.join(focus) if focus else 'prática geral e consolidação.')]
     if result.get('corrections'):
-        lines.extend(["", "*Algumas correções importantes:"])
-        for item in result['corrections'][:4]:
+        lines.extend(["", f"*Correções das suas respostas ({len(result['corrections'])} pontos):"])
+        for item in result['corrections']:
             original = str(item.get('original','')).strip()
             improved = str(item.get('improved','')).strip()
             explanation = str(item.get('explanation_pt','')).strip()
+            issue_type = str(item.get('issue_type','')).strip()
+            label = "Possível erro de digitação" if issue_type == "possible_typo" else ("Sugestão mais natural" if issue_type == "naturalness" else "Correção")
             if original and improved:
-                lines.append(f"• _{original}_ → *{improved}*" + (f" ({explanation})" if explanation else ""))
+                lines.append(f"• {label}: _{original}_ → *{improved}*" + (f". {explanation}" if explanation else ""))
+    else:
+        lines.extend(["", "Não encontrei erros claros nas respostas avaliadas. Vamos confirmar isso nas próximas atividades."])
     if result.get('study_plan'):
         lines.extend(["", "*Seu começo de plano de estudos:"])
         for item in result['study_plan'][:3]:
             topic = str(item.get('topic','Prática')).strip()
             activity = str(item.get('activity','')).strip()
             if activity: lines.append(f"• *{topic}:* {activity}")
-    lines.extend(["", "Essa é uma estimativa inicial baseada em respostas por texto, não uma certificação. Ainda não avaliamos pronúncia nem compreensão oral. Vou usar esse resultado para adaptar nossas próximas atividades. 💚"])
+    lines.extend(["", f"Avaliei as {len(answers)} respostas deste nivelamento. Esta é uma estimativa por texto, não uma certificação; pronúncia e compreensão oral ainda não foram avaliadas.", "Na próxima conversa, vamos começar pelas prioridades do seu plano. 💚"])
     return "\n".join(lines)
 
 def cancel_diagnostic(jid: str) -> bool:
