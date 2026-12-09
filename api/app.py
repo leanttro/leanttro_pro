@@ -1284,9 +1284,10 @@ async def lifespan(app: FastAPI):
 # ─────────────────────────────────────────
 app = FastAPI(title="Prospector IA", version="1.0.0", lifespan=lifespan)
 
-# Charlie's English: módulo isolado; não altera rotas, banco ou workers do Prospector.
+# Charlie's English: rotas adicionais e isoladas; não substituem rotas do Prospector.
 from charlie import router as charlie_router
 app.include_router(charlie_router)
+
 
 # ── Origens permitidas (CORS) ──────────────────────────────────────────────
 # Adicione aqui qualquer novo domínio/subdomínio que precise acessar a API.
