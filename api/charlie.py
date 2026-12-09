@@ -17,6 +17,8 @@ import redis.asyncio as redis
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import HTMLResponse
 
+import charlie_learning as learning
+
 router = APIRouter(tags=["Charlie's English"])
 
 CHARLIE_DB_PATH = os.getenv("CHARLIE_DB_PATH", "/data/charlie.sqlite")
@@ -102,6 +104,8 @@ def init_charlie_db() -> None:
         conn.commit()
     finally:
         conn.close()
+    # Migração pedagógica aditiva no mesmo SQLite exclusivo do Charlie.
+    learning.init_learning_db()
 
 
 def register_event(event_type: str, description: str = "") -> None:
@@ -136,7 +140,9 @@ def normalize_sender(payload: dict[str, Any]) -> tuple[str, str]:
     return candidate, digits
 
 
-def build_system_prompt(settings: dict[str, Any], push_name: str = "") -> str:
+def build_system_prompt(
+    settings: dict[str, Any], push_name: str = "", learning_context: str = ""
+) -> str:
     name = settings.get("character_name") or "Charlie"
     personality = settings.get("personality") or "Amigável, bem-humorado e encorajador."
     mode = settings.get("language_mode") or "adaptativo"
@@ -159,6 +165,8 @@ Você é {name}, um companheiro pessoal de estudos de inglês pelo WhatsApp.
 Personalidade: {personality}
 {language_rule}
 {student}
+
+{learning_context}
 
 REGRAS:
 - Seja acolhedor, espontâneo, humano e objetivo; não pareça um robô ou professor rígido.
@@ -239,8 +247,9 @@ async def generate_reply(
         raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada.")
 
     settings, history = load_settings_and_history(jid)
+    learning_context = learning.get_learning_context(jid)
     messages = [
-        {"role": "system", "content": build_system_prompt(settings, push_name)}
+        {"role": "system", "content": build_system_prompt(settings, push_name, learning_context)}
     ]
     messages.extend(history)
     # A mensagem atual já foi gravada no SQLite e está no histórico.
@@ -405,11 +414,23 @@ async def charlie_webhook_message(
         return {"ok": True, "ignored": "duplicate"}
 
     try:
-        reply = await generate_reply(
-            jid=jid,
-            user_text=text[:6000],
-            push_name=str(payload.get("pushName") or "")[:100],
-        )
+        push_name = str(payload.get("pushName") or "")[:100]
+        if learning.is_cancel_diagnostic_request(text):
+            cancelled = learning.cancel_diagnostic(jid)
+            reply = (
+                "Nivelamento pausado. Quando quiser continuar, é só me chamar. 😊"
+                if cancelled else "Não há um nivelamento ativo no momento."
+            )
+        elif learning.is_start_diagnostic_request(text):
+            reply = learning.start_diagnostic(jid, push_name)
+        else:
+            diagnostic_reply = await learning.process_diagnostic_answer(jid, text[:6000])
+            if diagnostic_reply is not None:
+                reply = diagnostic_reply
+            else:
+                reply = await generate_reply(
+                    jid=jid, user_text=text[:6000], push_name=push_name
+                )
         await send_via_baileys(jid, reply)
         save_assistant_message(jid, reply)
         register_event(
