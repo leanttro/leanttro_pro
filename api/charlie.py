@@ -25,7 +25,7 @@ CHARLIE_DB_PATH = os.getenv("CHARLIE_DB_PATH", "/data/charlie.sqlite")
 CHARLIE_REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
 CHARLIE_REDIS_PREFIX = os.getenv("CHARLIE_REDIS_PREFIX", "charlie:")
 CHARLIE_BAILEYS_URL = os.getenv(
-    "BAILEYS_URL", "http://prospector-baileys:3000"
+    "CHARLIE_BAILEYS_URL", os.getenv("BAILEYS_URL", "http://prospector-baileys:3000")
 ).rstrip("/")
 CHARLIE_GROQ_API_KEY = os.getenv("CHARLIE_GROQ_API_KEY", "").strip()
 CHARLIE_GROQ_MODEL = os.getenv(
@@ -36,17 +36,10 @@ CHARLIE_GROQ_API_URL = os.getenv(
 ).strip()
 CHARLIE_ENABLED = os.getenv("CHARLIE_ENABLED", "0").strip() == "1"
 CHARLIE_WEBHOOK_TOKEN = os.getenv("CHARLIE_WEBHOOK_TOKEN", "").strip()
+CHARLIE_PANEL_TOKEN = os.getenv("CHARLIE_PANEL_TOKEN", "").strip()
+CHARLIE_GROUP_TRIGGER = os.getenv("CHARLIE_GROUP_TRIGGER", "!charlie").strip().lower()
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "painel_charlie.html"
 
-
-def allowed_numbers() -> set[str]:
-    """Números autorizados em formato internacional, somente dígitos."""
-    raw = os.getenv("CHARLIE_ALLOWED_NUMBERS", "")
-    return {
-        re.sub(r"\D", "", item)
-        for item in raw.split(",")
-        if re.sub(r"\D", "", item)
-    }
 
 
 def get_charlie_db() -> sqlite3.Connection:
@@ -93,6 +86,14 @@ def init_charlie_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_charlie_messages_jid_id
                 ON charlie_messages(jid, id DESC);
+
+            CREATE TABLE IF NOT EXISTS charlie_groups (
+                group_jid TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
 
             CREATE UNIQUE INDEX IF NOT EXISTS idx_charlie_messages_message_id
                 ON charlie_messages(message_id)
@@ -393,6 +394,111 @@ def is_cancel_diagnostic_request(text: str) -> bool:
 
 
 
+def verify_panel_token(token: str | None) -> None:
+    if not CHARLIE_PANEL_TOKEN:
+        raise HTTPException(status_code=503, detail="Configure CHARLIE_PANEL_TOKEN para administrar as turmas.")
+    if not token or not hmac.compare_digest(token, CHARLIE_PANEL_TOKEN):
+        raise HTTPException(status_code=401, detail="Token do painel inválido.")
+
+
+def get_active_group(group_jid: str) -> dict[str, Any] | None:
+    init_charlie_db()
+    conn = get_charlie_db()
+    try:
+        row = conn.execute("SELECT * FROM charlie_groups WHERE group_jid=? AND active=1", (group_jid,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def has_active_assessment(jid: str) -> bool:
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT 1 FROM learning_assessments WHERE jid=? AND status='in_progress' LIMIT 1", (jid,)).fetchone()
+        return bool(row)
+    finally:
+        conn.close()
+
+
+@router.get("/charlie/api/groups")
+async def charlie_groups_list(
+    x_charlie_panel_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    init_charlie_db()
+    conn = get_charlie_db()
+    try:
+        rows = conn.execute("SELECT group_jid, display_name, active, created_at FROM charlie_groups ORDER BY display_name COLLATE NOCASE").fetchall()
+        return {"groups": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@router.get("/charlie/api/groups/discover")
+async def charlie_groups_discover(
+    x_charlie_panel_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            response = await client.get(f"{CHARLIE_BAILEYS_URL}/groups")
+        if response.status_code >= 400:
+            raise RuntimeError(f"Baileys HTTP {response.status_code}: {response.text[:250]}")
+        return response.json()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Não foi possível consultar os grupos do Charlie: {str(exc)[:300]}")
+
+
+@router.post("/charlie/api/groups")
+async def charlie_group_add(
+    payload: dict[str, Any],
+    x_charlie_panel_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    group_jid = str(payload.get("group_jid") or "").strip()
+    display_name = str(payload.get("display_name") or "").strip()[:100]
+    if not group_jid.endswith("@g.us") or not display_name:
+        raise HTTPException(status_code=400, detail="Selecione um grupo e informe o nome da turma.")
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            response = await client.get(f"{CHARLIE_BAILEYS_URL}/groups")
+        response.raise_for_status()
+        eligible = {g.get("id") for g in response.json().get("groups", []) if g.get("isAdmin")}
+        if group_jid not in eligible:
+            raise HTTPException(status_code=403, detail="O número conectado ao Charlie precisa ser administrador desse grupo.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Não foi possível validar o grupo: {str(exc)[:250]}")
+    init_charlie_db()
+    conn = get_charlie_db()
+    try:
+        conn.execute("INSERT INTO charlie_groups(group_jid, display_name, active) VALUES(?,?,1) ON CONFLICT(group_jid) DO UPDATE SET display_name=excluded.display_name, active=1, updated_at=CURRENT_TIMESTAMP", (group_jid, display_name))
+        conn.commit()
+    finally:
+        conn.close()
+    register_event("group_added", f"Turma ativada: {display_name}")
+    return {"ok": True, "group_jid": group_jid, "display_name": display_name}
+
+
+@router.delete("/charlie/api/groups/{group_jid}")
+async def charlie_group_remove(
+    group_jid: str,
+    x_charlie_panel_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    conn = get_charlie_db()
+    try:
+        cur = conn.execute("UPDATE charlie_groups SET active=0, updated_at=CURRENT_TIMESTAMP WHERE group_jid=?", (group_jid,))
+        conn.commit()
+    finally:
+        conn.close()
+    if not cur.rowcount:
+        raise HTTPException(status_code=404, detail="Turma não encontrada.")
+    register_event("group_removed", f"Turma desativada: {group_jid}")
+    return {"ok": True}
+
+
 def register_event(event_type: str, description: str = "") -> None:
     conn = get_charlie_db()
     try:
@@ -404,25 +510,6 @@ def register_event(event_type: str, description: str = "") -> None:
     finally:
         conn.close()
 
-
-def normalize_sender(payload: dict[str, Any]) -> tuple[str, str]:
-    """Retorna JID utilizável para resposta e telefone em dígitos.
-
-    Em eventos LID, exige que o Baileys tenha resolvido phoneJid. Não tenta
-    autorizar o identificador LID como se fosse número de telefone.
-    """
-    remote_jid = str(payload.get("remoteJid") or "").strip()
-    phone_jid = str(payload.get("phoneJid") or "").strip()
-
-    if phone_jid.endswith("@s.whatsapp.net"):
-        candidate = phone_jid
-    elif remote_jid.endswith("@s.whatsapp.net"):
-        candidate = remote_jid
-    else:
-        return "", ""
-
-    digits = re.sub(r"\D", "", candidate.split("@", 1)[0])
-    return candidate, digits
 
 
 def build_system_prompt(
@@ -614,8 +701,9 @@ async def charlie_status() -> dict[str, Any]:
         "whatsapp_connected": False,
         "charlie_enabled": CHARLIE_ENABLED,
         "groq_configured": bool(CHARLIE_GROQ_API_KEY),
-        "allowed_numbers_configured": bool(allowed_numbers()),
+        "groups_configured": True,
         "webhook_secure": bool(CHARLIE_WEBHOOK_TOKEN),
+        "panel_secure": bool(CHARLIE_PANEL_TOKEN),
     }
 
     redis_client = None
@@ -787,65 +875,70 @@ async def charlie_webhook_message(
     payload: dict[str, Any],
     x_charlie_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Recebe uma cópia opcional de mensagem privada encaminhada pelo Baileys."""
+    """Recebe mensagens de grupos cadastrados, mantendo um perfil por participante."""
     if not CHARLIE_ENABLED:
         return {"ok": True, "ignored": "charlie_disabled"}
-
     if not CHARLIE_WEBHOOK_TOKEN:
-        raise HTTPException(
-            status_code=503, detail="CHARLIE_WEBHOOK_TOKEN não configurado na API."
-        )
-    if not x_charlie_token or not hmac.compare_digest(
-        x_charlie_token, CHARLIE_WEBHOOK_TOKEN
-    ):
+        raise HTTPException(status_code=503, detail="CHARLIE_WEBHOOK_TOKEN não configurado na API.")
+    if not x_charlie_token or not hmac.compare_digest(x_charlie_token, CHARLIE_WEBHOOK_TOKEN):
         raise HTTPException(status_code=401, detail="Token do Charlie inválido.")
-
     if payload.get("fromMe"):
         return {"ok": True, "ignored": "outgoing_message"}
 
-    text = str(payload.get("text") or "").strip()
-    if not text:
+    group_jid = str(payload.get("groupJid") or payload.get("remoteJid") or "").strip()
+    participant_jid = str(payload.get("participantJid") or "").strip()
+    if not group_jid.endswith("@g.us"):
+        return {"ok": True, "ignored": "not_group"}
+    if not participant_jid or "@" not in participant_jid:
+        return {"ok": True, "ignored": "participant_not_resolved"}
+    group = get_active_group(group_jid)
+    if not group:
+        return {"ok": True, "ignored": "group_not_enabled"}
+
+    raw_text = str(payload.get("text") or "").strip()
+    if not raw_text:
         return {"ok": True, "ignored": "not_text"}
+    student_jid = participant_jid
+    push_name = str(payload.get("pushName") or "")[:100]
 
-    jid, sender_digits = normalize_sender(payload)
-    if not jid or not sender_digits:
-        return {"ok": True, "ignored": "sender_not_resolved"}
-
-    if sender_digits not in allowed_numbers():
-        return {"ok": True, "ignored": "sender_not_allowed"}
+    # Em grupo, Charlie só inicia uma conversa quando chamado por !charlie.
+    # Respostas de um nivelamento já iniciado continuam sem precisar repetir o comando.
+    trigger = CHARLIE_GROUP_TRIGGER or "!charlie"
+    lowered = raw_text.lower()
+    if lowered.startswith(trigger):
+        text = raw_text[len(trigger):].strip(" :,-\n\t")
+    elif is_start_diagnostic_request(raw_text) or is_cancel_diagnostic_request(raw_text):
+        text = raw_text
+    elif has_active_assessment(student_jid):
+        text = raw_text
+    else:
+        return {"ok": True, "ignored": "not_addressed_to_charlie"}
+    if not text:
+        text = "Quero começar a aprender inglês."
 
     message_id = str(payload.get("messageId") or "").strip() or None
     init_charlie_db()
-    if not save_user_message(jid, text[:6000], message_id):
+    if not save_user_message(student_jid, text[:6000], message_id):
         return {"ok": True, "ignored": "duplicate"}
 
     try:
-        push_name = str(payload.get("pushName") or "")[:100]
         if is_cancel_diagnostic_request(text):
-            cancelled = cancel_diagnostic(jid)
-            reply = (
-                "Nivelamento pausado. Quando quiser continuar, é só me chamar. 😊"
-                if cancelled else "Não há um nivelamento ativo no momento."
-            )
+            cancelled = cancel_diagnostic(student_jid)
+            reply = ("Nivelamento pausado. Quando quiser continuar, é só me chamar com !charlie. 😊"
+                     if cancelled else "Não há um nivelamento ativo no momento.")
         elif is_start_diagnostic_request(text):
-            reply = start_diagnostic(jid, push_name)
+            reply = start_diagnostic(student_jid, push_name)
         else:
-            diagnostic_reply = await process_diagnostic_answer(jid, text[:6000])
+            diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000])
             if diagnostic_reply is not None:
                 reply = diagnostic_reply
             else:
-                reply = await generate_reply(
-                    jid=jid, user_text=text[:6000], push_name=push_name
-                )
-        await send_via_baileys(jid, reply)
-        save_assistant_message(jid, reply)
-        register_event(
-            "message_replied", f"Resposta enviada para final {sender_digits[-4:]}"
-        )
-        return {"ok": True, "replied": True}
+                reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
+        # Responde no grupo, mas grava o histórico e o perfil usando o JID do aluno.
+        await send_via_baileys(group_jid, f"{push_name + ', ' if push_name else ''}{reply}")
+        save_assistant_message(student_jid, reply)
+        register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
+        return {"ok": True, "replied": True, "student": student_jid, "group": group_jid}
     except Exception as exc:
         register_event("message_error", str(exc))
-        raise HTTPException(
-            status_code=502,
-            detail=f"Falha ao processar mensagem do Charlie: {str(exc)[:400]}",
-        )
+        raise HTTPException(status_code=502, detail=f"Falha ao processar mensagem do Charlie: {str(exc)[:400]}")
