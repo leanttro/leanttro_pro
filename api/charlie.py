@@ -503,6 +503,34 @@ def has_active_lesson(jid: str) -> bool:
         conn.close()
 
 
+def get_active_lesson(jid: str) -> dict[str, Any] | None:
+    """Recupera o conteúdo exato da última microaula ainda em andamento."""
+    conn = _learning_connect()
+    try:
+        row = conn.execute(
+            """SELECT id, topic, lesson_text, status
+               FROM learning_lessons
+               WHERE jid=? AND status IN ('sent','in_progress')
+               ORDER BY id DESC LIMIT 1""",
+            (jid,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def finish_active_lesson(lesson_id: int) -> None:
+    conn = _learning_connect()
+    try:
+        conn.execute(
+            "UPDATE learning_lessons SET status='completed' WHERE id=?",
+            (lesson_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 @router.get("/charlie/api/groups")
 async def charlie_groups_list(
     x_charlie_panel_token: str | None = Header(default=None),
@@ -740,6 +768,52 @@ async def generate_reply(
     if not reply:
         raise RuntimeError("O provedor de IA retornou uma resposta vazia.")
     return reply
+
+
+async def generate_lesson_reply(
+    jid: str, user_text: str, lesson: dict[str, Any], push_name: str = ""
+) -> tuple[str, bool]:
+    """Continua a microaula ativa usando o exercício original como referência."""
+    if not CHARLIE_GROQ_API_KEY:
+        raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada.")
+
+    settings, history = load_settings_and_history(jid)
+    learning_context = get_learning_context(jid)
+    system = build_system_prompt(settings, push_name, learning_context)
+    system += """
+
+MODO DE CONTINUIDADE DE MICROAULA PRIVADA:
+O aluno está respondendo à aula abaixo. Não comece uma conversa genérica nem crie outro nivelamento.
+Use o texto da aula e o exercício pendente como contexto obrigatório. Primeiro interprete a resposta,
+mesmo que esteja curta ou contenha erros. Diga o que acertou, corrija apenas o necessário com explicação
+breve em português e, se o exercício ainda não foi respondido corretamente/completamente, dê uma dica
+ou peça uma tentativa corrigida. Se concluiu o exercício, parabenize e proponha no máximo uma próxima
+atividade curta relacionada ao mesmo objetivo. Não diga que concluiu se a resposta não demonstrar isso.
+Quando o exercício da aula estiver realmente concluído, acrescente ao final o marcador técnico [AULA_CONCLUIDA].
+Não use esse marcador enquanto ainda estiver aguardando resposta, correção ou nova tentativa.
+
+AULA ATIVA (fonte de verdade):
+""" + str(lesson.get("lesson_text") or "")[:12000]
+    messages = [{"role": "system", "content": system}]
+    messages.extend(history)
+    async with httpx.AsyncClient(timeout=45) as client:
+        response = await client.post(
+            CHARLIE_GROQ_API_URL,
+            headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
+            json={"model": CHARLIE_GROQ_MODEL, "messages": messages,
+                  "temperature": 0.35, "max_tokens": 650},
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(f"Provedor de IA HTTP {response.status_code}: {response.text[:500]}")
+    reply = response.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+    if not reply:
+        raise RuntimeError("O provedor de IA retornou uma resposta vazia.")
+
+    # Só encerra quando a IA identifica explicitamente que o exercício foi concluído.
+    # A resposta visível continua natural; a conclusão é conservadora por padrão.
+    completed = bool(re.search(r"\[AULA_CONCLUIDA\]", reply, re.IGNORECASE))
+    reply = re.sub(r"\s*\[AULA_CONCLUIDA\]\s*", "", reply, flags=re.IGNORECASE).strip()
+    return reply, completed
 
 
 async def send_via_baileys(jid: str, message: str) -> None:
@@ -993,7 +1067,11 @@ async def charlie_webhook_message(
         # o Baileys fornecer phoneJid para resolver o número real.
         if not (remote_jid.endswith("@s.whatsapp.net") or remote_jid.endswith("@lid")):
             return {"ok": True, "ignored": "unsupported_chat"}
-        student_jid = normalize_student_jid(participant_jid or remote_jid)
+        phone_jid = str(payload.get("phoneJid") or "").strip()
+        # Um LID nunca deve virar identidade pedagógica: preferimos o telefone
+        # resolvido pelo Baileys e só usamos remoteJid quando já é PN.
+        identity = phone_jid if phone_jid.endswith("@s.whatsapp.net") else remote_jid
+        student_jid = normalize_student_jid(identity)
         destination_jid = student_jid
         group = None
         group_jid = ""
@@ -1045,9 +1123,20 @@ async def charlie_webhook_message(
                 jid=student_jid, user_text=text[:6000], push_name=push_name
             )
         elif active_lesson:
-            # A aula enviada pelo painel continua no privado: a resposta do aluno
-            # entra no histórico individual e Charlie corrige/propõe a próxima etapa.
-            reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
+            # Retoma explicitamente a microaula enviada pelo painel, não apenas
+            # o histórico genérico da conversa.
+            lesson = get_active_lesson(student_jid)
+            if lesson:
+                reply, lesson_completed = await generate_lesson_reply(
+                    jid=student_jid, user_text=text[:6000], lesson=lesson,
+                    push_name=push_name,
+                )
+                if lesson_completed:
+                    finish_active_lesson(int(lesson["id"]))
+            else:
+                reply = await generate_reply(
+                    jid=student_jid, user_text=text[:6000], push_name=push_name
+                )
         else:
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
 
@@ -1056,8 +1145,7 @@ async def charlie_webhook_message(
         if is_group:
             register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
             return {"ok": True, "replied": True, "student": student_jid, "group": group_jid}
-        student_digits = re.sub(r"\D", "", student_jid)
-        register_event("private_lesson_replied", f"Aula privada | aluno final {student_digits[-4:]}")
+        register_event("private_lesson_replied", f"Aula privada | aluno final {re.sub(r'\D', '', student_jid) [-4:]}")
         return {"ok": True, "replied": True, "student": student_jid, "private": True}
     except Exception as exc:
         register_event("message_error", str(exc))
