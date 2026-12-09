@@ -38,7 +38,7 @@ services:
       REDIS_URL: ${REDIS_URL:?Defina REDIS_URL (Internal Connection URL do Redis do Dokploy)}
       CHARLIE_WEBHOOK_URL: ${CHARLIE_WEBHOOK_URL:?Defina CHARLIE_WEBHOOK_URL (http://APP_NAME:8000/charlie/webhook/mensagem)}
       CHARLIE_WEBHOOK_TOKEN: ${CHARLIE_WEBHOOK_TOKEN:?Defina CHARLIE_WEBHOOK_TOKEN igual ao configurado na API}
-      CHARLIE_GROUP_TRIGGER: ${CHARLIE_GROUP_TRIGGER:-!charlie}
+      CHARLIE_GROUP_TRIGGER: ${CHARLIE_GROUP_TRIGGER:-!hellocharlie}
       AUTOCURA: ${AUTOCURA:-0}
     expose:
       - "3000"
