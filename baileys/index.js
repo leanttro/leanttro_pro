@@ -39,50 +39,19 @@ app.use(express.json({ limit: '50mb' }))
 
 // Charlie's English: relay opcional e independente. Sem estas duas variáveis,
 // o fluxo do Baileys/Prospector permanece exatamente como antes.
+const WHATSAPP_ROLE = (process.env.WHATSAPP_ROLE || 'prospector').trim().toLowerCase()
 const CHARLIE_WEBHOOK_URL = (process.env.CHARLIE_WEBHOOK_URL || '').trim()
 const CHARLIE_WEBHOOK_TOKEN = (process.env.CHARLIE_WEBHOOK_TOKEN || '').trim()
+const AUTH_DIR = process.env.AUTH_DIR || (WHATSAPP_ROLE === 'charlie' ? 'auth_charlie' : 'auth_info_final')
 
-// Aceita números separados por vírgula, ponto e vírgula ou espaço.
-// Normaliza DDI 55 opcional para evitar diferença entre 5511... e 11...
-function normalizeCharlieNumber(value) {
-    let digits = String(value || '').replace(/\\D/g, '')
-    if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
-        digits = digits.slice(2)
-    }
-    return digits
-}
+console.log(`📲 WhatsApp role=${WHATSAPP_ROLE} | auth=${AUTH_DIR} | CharlieWebhook=${CHARLIE_WEBHOOK_URL ? 'OK' : 'AUSENTE'}`)
 
-const CHARLIE_ALLOWED_NUMBERS = new Set(
-    (process.env.CHARLIE_ALLOWED_NUMBERS || '')
-        .split(/[,;\\s]+/)
-        .map(normalizeCharlieNumber)
-        .filter(Boolean)
-)
-
-console.log(
-    `🧭 Charlie routing carregado | autorizados=${CHARLIE_ALLOWED_NUMBERS.size}` +
-    ` | URL=${CHARLIE_WEBHOOK_URL ? 'OK' : 'AUSENTE'}` +
-    ` | TOKEN=${CHARLIE_WEBHOOK_TOKEN ? 'OK' : 'AUSENTE'}`
-)
-
-function isCharlieNumber(remoteJid, phoneJid) {
-    // Somente conversas privadas. Grupos e canais continuam fora do Charlie.
-    const candidate = (phoneJid && phoneJid.endsWith('@s.whatsapp.net'))
-        ? phoneJid
-        : (remoteJid && remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : '')
-    if (!candidate) {
-        console.log('🧭 Charlie routing: sem número privado resolvido; Prospector mantido.')
-        return false
-    }
-
-    const digits = normalizeCharlieNumber(candidate.split('@')[0])
-    const autorizado = CHARLIE_ALLOWED_NUMBERS.has(digits)
-    console.log(
-        `🧭 Charlie routing | final=${digits.slice(-4).padStart(4, '*')}` +
-        ` | autorizado=${autorizado ? 'SIM' : 'NÃO'}` +
-        ` | lista=${CHARLIE_ALLOWED_NUMBERS.size}`
-    )
-    return autorizado
+function isConnectedAdmin(metadata, sock) {
+    const ownIds = new Set([sock?.user?.id, sock?.user?.lid].filter(Boolean).map(x => String(x).replace(/:\d+@/, '@')))
+    return (metadata?.participants || []).some(p => {
+        const ids = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(x => String(x).replace(/:\d+@/, '@'))
+        return ids.some(id => ownIds.has(id)) && (p.admin === 'admin' || p.admin === 'superadmin')
+    })
 }
 
 
@@ -198,10 +167,10 @@ const redisClient = createClient({ url: process.env.REDIS_URL || 'redis://redis:
 redisClient.connect().catch(e => console.error('Redis connect error:', e))
 
 async function salvarQRnoRedis(qrBase64) {
-    try { await redisClient.set('baileys:qr', qrBase64, { EX: 60 }) } catch(e) {}
+    try { await redisClient.set(`baileys:${WHATSAPP_ROLE}:qr`, qrBase64, { EX: 60 }) } catch(e) {}
 }
 async function limparQRnoRedis() {
-    try { await redisClient.del('baileys:qr') } catch(e) {}
+    try { await redisClient.del(`baileys:${WHATSAPP_ROLE}:qr`) } catch(e) {}
 }
 
 const TYPEBOT_URL = process.env.TYPEBOT_URL
@@ -227,7 +196,7 @@ async function transcreverAudio(buffer, mime, usuarioId) {
 }
 let sockGlobal
 let currentSock = null   // socket ativo; sockets antigos sao ignorados (evita reconexao duplicada)
-const AUTH_DIR = 'auth_info_final'
+// AUTH_DIR definido pela função/instância acima
 
 // Apaga o conteudo da sessao (a pasta e um volume, entao nao removemos a pasta em si)
 function limparSessao() {
@@ -487,8 +456,10 @@ async function _conectar() {
         const remoteJid = msg.key.remoteJid
         console.log(`📥 Mensagem recebida: tipo=${Object.keys(msg.message)[0]} de=${remoteJid} fromMe=${!!msg.key.fromMe}`)
 
-        // Ignora grupos (@g.us) — responde APENAS no privado
-        if (remoteJid.endsWith('@g.us')) return
+        const isGroup = remoteJid.endsWith('@g.us')
+        // As instâncias são isoladas por função: Prospector só privado; Charlie só grupos.
+        if (WHATSAPP_ROLE === 'prospector' && isGroup) return
+        if (WHATSAPP_ROLE === 'charlie' && !isGroup) return
 
         const pushName  = msg.pushName || ''
         const fromMe    = msg.key.fromMe || false
@@ -532,7 +503,7 @@ async function _conectar() {
                 io.emit('nova_mensagem', { remoteJid, pushName, fromMe, mediaType: 'audio', mediaBase64: `data:${mime};base64,${base64}` })
 
                 // ── Transcrição automática (só áudios RECEBIDOS, só no privado) ──
-                if (TRANSCREVER_AUDIOS && !fromMe && !audiosJaTratados.has(msg.key.id)) {
+                if (WHATSAPP_ROLE === 'prospector' && !remoteJid.endsWith('@g.us') && TRANSCREVER_AUDIOS && !fromMe && !audiosJaTratados.has(msg.key.id)) {
                     audiosJaTratados.add(msg.key.id)
                     if (audiosJaTratados.size > 500) audiosJaTratados.delete(audiosJaTratados.values().next().value)
                     // roda em segundo plano para não travar o resto do fluxo
@@ -564,70 +535,72 @@ async function _conectar() {
         }
 
         if (!fromMe && text) {
-            // ── Roteamento exclusivo: Charlie OU Prospector ───────────────────
             const usuarioId = parseInt(process.env.USUARIO_ID || '1')
-            let phoneJid = null
-            let encaminhadaCharlie = false
-            let destinatarioCharlie = false
-            try {
-                // Resolve @lid para número real (@s.whatsapp.net), quando possível.
-                const ehLid = remoteJid.endsWith('@lid')
-                if (ehLid) {
-                    let viaRepo = null
-                    try { viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid) } catch (e) {}
-                    const candidato = msg.key.remoteJidAlt || msg.key.senderPn || msg.key.participantPn || viaRepo || lidMap[remoteJid]
-                    if (candidato && candidato.endsWith('@s.whatsapp.net')) {
-                        phoneJid = candidato
-                        lidMap[remoteJid] = candidato
-                        console.log(`🔄 LID resolvido: ${remoteJid} → ${phoneJid}`)
-                    } else {
-                        console.log(`⚠️ LID não resolvido ${remoteJid} (pushName=${pushName})`)
-                    }
+            if (WHATSAPP_ROLE === 'charlie') {
+                // Charlie recebe somente mensagens de grupos nos quais o número conectado é admin.
+                const groupJid = remoteJid
+                let participantJid = msg.key.participant || msg.key.participantPn || msg.key.remoteJidAlt || ''
+                if (participantJid && participantJid.endsWith('@lid')) {
+                    try {
+                        const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(participantJid)
+                        if (pn && pn.endsWith('@s.whatsapp.net')) participantJid = pn
+                    } catch (e) {}
                 }
-
-                destinatarioCharlie = isCharlieNumber(remoteJid, phoneJid)
-
-                if (destinatarioCharlie) {
-                    // Número autorizado: encaminha somente ao Charlie. Não chama o Prospector.
-                    if (!CHARLIE_WEBHOOK_URL || !CHARLIE_WEBHOOK_TOKEN) {
-                        console.error('❌ Número autorizado para Charlie, mas CHARLIE_WEBHOOK_URL/TOKEN não estão configurados.')
-                    } else {
-                        await axios.post(CHARLIE_WEBHOOK_URL, {
-                            remoteJid,
-                            phoneJid,
-                            pushName,
-                            text,
-                            fromMe: false,
-                            messageId: msg.key.id || null
-                        }, {
-                            timeout: 15000,
-                            headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
-                        })
-                        encaminhadaCharlie = true
-                        console.log(`📚 Mensagem encaminhada exclusivamente ao Charlie | ${phoneJid || remoteJid} | destino=${CHARLIE_WEBHOOK_URL}`)
-                    }
+                if (!participantJid) {
+                    console.log(`⚠️ Charlie: participante não identificado no grupo ${groupJid}; ignorando.`)
+                } else if (!CHARLIE_WEBHOOK_URL || !CHARLIE_WEBHOOK_TOKEN) {
+                    console.error('❌ Instância Charlie sem CHARLIE_WEBHOOK_URL/TOKEN.')
                 } else {
-                    // Todos os demais números mantêm o fluxo original do Prospector.
-                    await axios.post(process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem', {
-                        usuario_id: usuarioId,
-                        remoteJid,
-                        lid: ehLid ? remoteJid : null,
-                        phoneJid,
-                        pushName,
-                        text,
-                        fromMe
-                    })
-                    console.log(`📨 Webhook enviado para IA (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
+                    try {
+                        const metadata = await sock.groupMetadata(groupJid)
+                        if (!isConnectedAdmin(metadata, sock)) {
+                            console.log(`⛔ Charlie suspenso: número conectado não é admin em ${groupJid}.`)
+                        } else {
+                            await axios.post(CHARLIE_WEBHOOK_URL, {
+                                remoteJid: groupJid,
+                                groupJid,
+                                participantJid,
+                                pushName,
+                                text,
+                                fromMe: false,
+                                messageId: msg.key.id || null
+                            }, {
+                                timeout: 20000,
+                                headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
+                            })
+                            console.log(`📚 Mensagem de grupo encaminhada ao Charlie | grupo=${groupJid} | aluno=${participantJid}`)
+                        }
+                    } catch (e) {
+                        console.error('❌ Falha no encaminhamento de grupo Charlie:', e.response?.status || e.message)
+                    }
                 }
-            } catch (e) {
-                // Não redireciona uma falha do Charlie ao Prospector: evita respostas do bot errado.
-                console.error(encaminhadaCharlie
-                    ? 'Erro após encaminhar mensagem ao Charlie:'
-                    : 'Erro ao encaminhar mensagem ao destino:', e.response?.status || e.message)
+            } else {
+                // Instância Prospector: preserva o fluxo privado original, sem roteamento Charlie.
+                let phoneJid = null
+                const ehLid = remoteJid.endsWith('@lid')
+                try {
+                    if (ehLid) {
+                        let viaRepo = null
+                        try { viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid) } catch (e) {}
+                        const candidato = msg.key.remoteJidAlt || msg.key.senderPn || msg.key.participantPn || viaRepo || lidMap[remoteJid]
+                        if (candidato && candidato.endsWith('@s.whatsapp.net')) {
+                            phoneJid = candidato
+                            lidMap[remoteJid] = candidato
+                            console.log(`🔄 LID resolvido: ${remoteJid} → ${phoneJid}`)
+                        }
+                    }
+                    await axios.post(process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem', {
+                        usuario_id: usuarioId, remoteJid, lid: ehLid ? remoteJid : null,
+                        phoneJid, pushName, text, fromMe
+                    })
+                    console.log(`📨 Webhook Prospector enviado (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
+                } catch (e) {
+                    console.error('Erro ao encaminhar mensagem ao Prospector:', e.response?.status || e.message)
+                }
             }
 
             // ── Typebot (só roda se TYPEBOT_URL estiver configurado E USAR_TYPEBOT=true) ──
-            if (!destinatarioCharlie && TYPEBOT_URL && process.env.USAR_TYPEBOT === 'true') {
+            if (WHATSAPP_ROLE === 'prospector' && TYPEBOT_URL && process.env.USAR_TYPEBOT === 'true') {
                 try {
                     const { data } = await axios.post(TYPEBOT_URL, { message: text, remoteJid })
                     if (data.messages && data.messages.length > 0) {
@@ -688,6 +661,26 @@ io.on('connection', (socket) => {
     })
 })
 
+app.get('/groups', async (req, res) => {
+    if (WHATSAPP_ROLE !== 'charlie') return res.status(403).json({ error: 'Endpoint disponível apenas na instância Charlie.' })
+    if (!sockGlobal?.user) return res.status(503).json({ connected: false, groups: [] })
+    try {
+        const groups = await sockGlobal.groupFetchAllParticipating()
+        const result = []
+        for (const [id, group] of Object.entries(groups || {})) {
+            let metadata = group
+            try { metadata = await sockGlobal.groupMetadata(id) } catch (e) {}
+            if (isConnectedAdmin(metadata, sockGlobal)) {
+                result.push({ id, subject: metadata.subject || group.subject || id, size: metadata.participants?.length || 0, isAdmin: true })
+            }
+        }
+        res.json({ connected: true, groups: result })
+    } catch (e) {
+        console.error('Falha ao listar grupos:', e.message)
+        res.status(500).json({ connected: true, groups: [], error: e.message })
+    }
+})
+
 app.get('/qrcode-json', async (req, res) => {
     if (!lastQR) return res.json({ qr: null })
     try {
@@ -720,9 +713,9 @@ app.post('/logout', async (req, res) => {
 
 app.get('/status', (req, res) => {
     if (sockGlobal && sockGlobal.user) {
-        res.json({ connected: true, number: sockGlobal.user.id.split(':')[0], problemaSessao })
+        res.json({ connected: true, number: sockGlobal.user.id.split(':')[0], role: WHATSAPP_ROLE, problemaSessao })
     } else {
-        res.json({ connected: false, number: "", qrPending: !!lastQR, problemaSessao })
+        res.json({ connected: false, number: "", role: WHATSAPP_ROLE, qrPending: !!lastQR, problemaSessao })
     }
 })
 
