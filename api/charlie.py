@@ -1520,6 +1520,8 @@ def get_active_lesson_audio_script(jid: str) -> str | None:
 
 
 def _student_awaiting_next_lesson(jid: str) -> bool:
+    # Garante que bancos antigos recebam a coluna antes da primeira leitura no webhook.
+    init_learning_db()
     conn = _learning_connect()
     try:
         row = conn.execute("SELECT awaiting_next_lesson FROM learning_profiles WHERE jid=?", (jid,)).fetchone()
@@ -1529,6 +1531,8 @@ def _student_awaiting_next_lesson(jid: str) -> bool:
 
 
 def _set_student_awaiting_next_lesson(jid: str, awaiting: bool) -> None:
+    # Garante a migração também quando esta função é chamada isoladamente.
+    init_learning_db()
     conn = _learning_connect()
     try:
         conn.execute("UPDATE learning_profiles SET awaiting_next_lesson=?,updated_at=CURRENT_TIMESTAMP WHERE jid=?", (1 if awaiting else 0, jid))
