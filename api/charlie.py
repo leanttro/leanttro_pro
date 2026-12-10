@@ -5,11 +5,13 @@ as variáveis próprias do Charlie. Não importa nem altera regras do Prospector
 """
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import os
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +27,7 @@ CHARLIE_DB_PATH = os.getenv("CHARLIE_DB_PATH", "/data/charlie.sqlite")
 CHARLIE_REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
 CHARLIE_REDIS_PREFIX = os.getenv("CHARLIE_REDIS_PREFIX", "charlie:")
 CHARLIE_BAILEYS_URL = os.getenv(
-    "CHARLIE_BAILEYS_URL", os.getenv("BAILEYS_URL", "http://prospector-baileys:3000")
+    "CHARLIE_BAILEYS_URL", "http://charlie-baileys:3000"
 ).rstrip("/")
 CHARLIE_GROQ_API_KEY = os.getenv("CHARLIE_GROQ_API_KEY", "").strip()
 CHARLIE_GROQ_MODEL = os.getenv(
@@ -39,6 +41,14 @@ CHARLIE_WEBHOOK_TOKEN = os.getenv("CHARLIE_WEBHOOK_TOKEN", "").strip()
 CHARLIE_PANEL_TOKEN = os.getenv("CHARLIE_PANEL_TOKEN", "").strip()
 CHARLIE_GROUP_TRIGGER = os.getenv("CHARLIE_GROUP_TRIGGER", "!hellocharlie").strip().lower()
 CHARLIE_HELLO_TRIGGER = "!hellocharlie"
+CHARLIE_AUDIO_MAX_BYTES = int(os.getenv("CHARLIE_AUDIO_MAX_BYTES", str(24 * 1024 * 1024)))
+CHARLIE_TTS_ON_AUDIO = os.getenv("CHARLIE_TTS_ON_AUDIO", "1").strip() == "1"
+CHARLIE_TTS_VOICE = os.getenv("CHARLIE_TTS_VOICE", "en-US-JennyNeural").strip()
+CHARLIE_TTS_RATE = os.getenv("CHARLIE_TTS_RATE", "+0%").strip()
+CHARLIE_GROQ_AUDIO_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+CHARLIE_GROQ_AUDIO_MODELS = list(dict.fromkeys([
+    x for x in [os.getenv("CHARLIE_GROQ_AUDIO_MODEL", "").strip(), "whisper-large-v3", "whisper-large-v3-turbo"] if x
+]))
 
 CHARLIE_WELCOME_MESSAGE = """Olá! Eu sou o Charlie, seu assistente de inglês. 🇬🇧
 
@@ -839,18 +849,102 @@ AULA ATIVA (fonte de verdade):
     return reply, completed
 
 
+async def transcribe_charlie_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+    """Transcreve áudio enviado ao Charlie usando a mesma família Whisper/Groq do Prospector."""
+    if not CHARLIE_GROQ_API_KEY:
+        raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada para transcrição.")
+    if not audio_bytes:
+        raise RuntimeError("O áudio recebido está vazio.")
+    if len(audio_bytes) > CHARLIE_AUDIO_MAX_BYTES:
+        raise RuntimeError("O áudio ultrapassa o limite de 24 MB.")
+
+    mime = (mime_type or "audio/ogg").split(";")[0].strip() or "audio/ogg"
+    suffix = ".ogg" if "ogg" in mime else ".mp3" if "mpeg" in mime or "mp3" in mime else ".audio"
+    last_error = ""
+    async with httpx.AsyncClient(timeout=90) as client:
+        for model in CHARLIE_GROQ_AUDIO_MODELS:
+            try:
+                response = await client.post(
+                    CHARLIE_GROQ_AUDIO_URL,
+                    headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}"},
+                    data={
+                        "model": model,
+                        "temperature": "0",
+                        "response_format": "json",
+                        "prompt": (
+                            "Transcreva fielmente a fala. O aluno está praticando inglês; "
+                            "preserve palavras e frases em inglês exatamente como faladas, "
+                            "mesmo que contenham erros gramaticais. Também pode haver explicações em português brasileiro."
+                        ),
+                    },
+                    files={"file": (f"charlie-audio{suffix}", audio_bytes, mime)},
+                )
+                if response.status_code == 200:
+                    transcript = str(response.json().get("text") or "").strip()
+                    if transcript:
+                        print(f"🎙️ [Charlie] Áudio transcrito com {model}: {len(transcript)} caracteres")
+                        return transcript
+                    last_error = "A transcrição não identificou fala."
+                else:
+                    last_error = f"Groq {model} HTTP {response.status_code}: {response.text[:250]}"
+            except Exception as exc:
+                last_error = str(exc)
+                print(f"🔴 [Charlie] Falha na transcrição com {model}: {exc}")
+    raise RuntimeError(last_error or "Não foi possível transcrever o áudio.")
+
+
+async def generate_charlie_speech(text: str) -> bytes:
+    """Gera MP3 com voz neural para responder a mensagens de áudio."""
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise RuntimeError("Dependência edge-tts ausente; reconstrua a imagem da API.") from exc
+
+    # Limite defensivo para não enviar textos enormes ao serviço de voz.
+    speech_text = (text or "").strip()[:3500]
+    if not speech_text:
+        raise RuntimeError("Não há texto para transformar em áudio.")
+
+    with tempfile.NamedTemporaryFile(prefix="charlie-", suffix=".mp3", delete=False) as temp:
+        temp_path = temp.name
+    try:
+        communicate = edge_tts.Communicate(
+            speech_text,
+            voice=CHARLIE_TTS_VOICE,
+            rate=CHARLIE_TTS_RATE or "+0%",
+        )
+        await communicate.save(temp_path)
+        audio = Path(temp_path).read_bytes()
+        if not audio:
+            raise RuntimeError("O serviço de voz retornou um arquivo vazio.")
+        return audio
+    finally:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+
+
 async def send_via_baileys(
-    jid: str, message: str, quoted_message_id: str | None = None
+    jid: str,
+    message: str,
+    quoted_message_id: str | None = None,
+    audio_bytes: bytes | None = None,
 ) -> None:
-    """Envia a resposta pelo Baileys citando a mensagem que a originou."""
-    async with httpx.AsyncClient(timeout=30) as client:
+    """Envia texto e, opcionalmente, áudio MP3 pelo Baileys."""
+    body: dict[str, Any] = {
+        "number": jid,
+        "message": message,
+        "quotedMessageId": quoted_message_id,
+    }
+    if audio_bytes:
+        body["audioBase64"] = base64.b64encode(audio_bytes).decode("ascii")
+        body["audioMime"] = "audio/mpeg"
+
+    async with httpx.AsyncClient(timeout=60) as client:
         response = await client.post(
             f"{CHARLIE_BAILEYS_URL}/ia-responder",
-            json={
-                "number": jid,
-                "message": message,
-                "quotedMessageId": quoted_message_id,
-            },
+            json=body,
         )
     if response.status_code >= 400:
         raise RuntimeError(
@@ -1078,8 +1172,23 @@ async def charlie_webhook_message(
         payload.get("participantJid") or payload.get("phoneJid") or ""
     ).strip()
     raw_text = str(payload.get("text") or "").strip()
-    if not raw_text:
-        return {"ok": True, "ignored": "not_text"}
+    audio_base64 = str(payload.get("audioBase64") or "").strip()
+    is_audio = bool(audio_base64)
+    if not raw_text and not is_audio:
+        return {"ok": True, "ignored": "not_text_or_audio"}
+
+    if is_audio:
+        try:
+            audio_bytes = base64.b64decode(audio_base64, validate=True)
+            raw_text = await transcribe_charlie_audio(
+                audio_bytes,
+                str(payload.get("audioMime") or "audio/ogg"),
+            )
+        except Exception as exc:
+            print(f"🔴 [Charlie] Não foi possível processar áudio: {exc}")
+            return {"ok": False, "error": "audio_transcription_failed", "detail": str(exc)[:250]}
+        if not raw_text:
+            return {"ok": True, "ignored": "audio_without_speech"}
 
     is_group = remote_jid.endswith("@g.us")
     if is_group:
@@ -1141,6 +1250,7 @@ async def charlie_webhook_message(
         or help_request
         or active_assessment
         or active_lesson
+        or (is_audio and not is_group)
     )
     if not addressed:
         return {"ok": True, "ignored": "not_addressed_to_charlie"}
@@ -1148,7 +1258,8 @@ async def charlie_webhook_message(
     message_id = str(payload.get("messageId") or "").strip() or None
     init_charlie_db()
     ensure_profile(student_jid, push_name)
-    if not save_user_message(student_jid, (text or raw_text)[:6000], message_id):
+    stored_user_text = (f"[Resposta enviada por áudio; transcrição]: {text or raw_text}" if is_audio else (text or raw_text))
+    if not save_user_message(student_jid, stored_user_text[:6000], message_id):
         return {"ok": True, "ignored": "duplicate"}
 
     try:
@@ -1190,10 +1301,21 @@ async def charlie_webhook_message(
         else:
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
 
+        outgoing_text = reply if not is_group else f"{push_name + ', ' if push_name else ''}{reply}"
+        speech_audio = None
+        if is_audio and not is_group and CHARLIE_TTS_ON_AUDIO:
+            try:
+                speech_audio = await generate_charlie_speech(reply)
+            except Exception as tts_exc:
+                # A falha de voz nunca deve impedir o envio da correção em texto.
+                print(f"⚠️ [Charlie] TTS indisponível; enviando somente texto: {tts_exc}")
+                register_event("audio_tts_error", str(tts_exc))
+
         await send_via_baileys(
             destination_jid,
-            reply if not is_group else f"{push_name + ', ' if push_name else ''}{reply}",
+            outgoing_text,
             quoted_message_id=message_id,
+            audio_bytes=speech_audio,
         )
         save_assistant_message(student_jid, reply)
         if is_group:
@@ -1201,7 +1323,15 @@ async def charlie_webhook_message(
             return {"ok": True, "replied": True, "student": student_jid, "group": group_jid}
         student_digits = re.sub(r"\D", "", student_jid)
         register_event("private_lesson_replied", f"Aula privada | aluno final {student_digits[-4:]}")
-        return {"ok": True, "replied": True, "student": student_jid, "private": True}
+        return {
+            "ok": True,
+            "replied": True,
+            "student": student_jid,
+            "private": True,
+            "received_audio": is_audio,
+            "sent_audio": bool(speech_audio),
+            "transcription": raw_text if is_audio else None,
+        }
     except Exception as exc:
         register_event("message_error", str(exc))
         raise HTTPException(status_code=502, detail=f"Falha ao processar mensagem do Charlie: {str(exc)[:400]}")
