@@ -190,6 +190,42 @@ DIAGNOSTIC_STEPS = {
 def _learning_connect() -> sqlite3.Connection:
     return get_charlie_db()
 
+
+# Trilha estruturada do iniciante absoluto ao B1.
+# Cada unidade combina explicação curta, exemplos e uma tarefa verificável.
+BEGINNER_CURRICULUM = [
+    {"stage":"Pré-A1","title":"Cumprimentos e apresentações","goal":"Cumprimentar e dizer o próprio nome",
+     "lesson":"Hoje você vai aprender a cumprimentar alguém e dizer seu nome.\n\nEm inglês:\n• Hello = Olá\n• Hi = Oi\n• My name is... = Meu nome é...\n• I am... = Eu sou...\n\nExemplos:\n• Hello! My name is Ana.\n• Hi! I am Carlos.\n\nEm português: *I am* pode significar “eu sou” ou “eu estou”, dependendo do contexto.\n\nEXERCÍCIO: complete em inglês: “Hello! My name is ____.” Escreva seu nome no espaço."},
+    {"stage":"Pré-A1","title":"Pronomes e verbo to be","goal":"Usar I am, you are e he/she is",
+     "lesson":"Vamos conhecer três pronomes:\n• I = eu\n• You = você\n• He = ele / She = ela\n\nCom o verbo *to be*:\n• I am = eu sou/estou\n• You are = você é/está\n• He is = ele é/está\n• She is = ela é/está\n\nEXERCÍCIO: traduza para inglês: “Eu estou feliz.”"},
+    {"stage":"Pré-A1","title":"Coisas e pessoas: a/an","goal":"Nomear objetos com frases simples",
+     "lesson":"Em inglês, usamos *a* ou *an* antes de muitos substantivos no singular.\n• a book = um livro\n• a phone = um telefone\n• an apple = uma maçã\n\nUsamos *an* antes de som vocálico. Não é apenas a primeira letra: o som importa.\n\nEXERCÍCIO: complete: “This is ___ apple.” (a ou an?)"},
+    {"stage":"A1","title":"Falar sobre rotina","goal":"Construir frases no Simple Present",
+     "lesson":"O *Simple Present* fala de hábitos e rotinas.\n• I work = Eu trabalho\n• I study English = Eu estudo inglês\n• I live in Brazil = Eu moro no Brasil\n\nCom *he/she/it*, normalmente acrescentamos -s: She works.\n\nEXERCÍCIO: escreva uma frase em inglês sobre algo que você faz todos os dias."},
+    {"stage":"A1","title":"Perguntas com do e does","goal":"Fazer perguntas simples",
+     "lesson":"Para perguntas no presente, usamos *do* com I/you/we/they e *does* com he/she/it.\n• Do you work? = Você trabalha?\n• Does she study? = Ela estuda?\n\nDepois de *does*, o verbo principal fica sem -s.\n\nEXERCÍCIO: transforme em pergunta: “You like music.”"},
+    {"stage":"A1","title":"Descrever pessoas e lugares","goal":"Usar adjetivos e there is/are",
+     "lesson":"Adjetivos descrevem pessoas e coisas:\n• happy = feliz\n• tired = cansado\n• beautiful = bonito(a)\n\n*There is* = há/existe (singular). *There are* = há/existem (plural).\n\nEXERCÍCIO: complete: “There ___ two books on the table.”"},
+    {"stage":"A1","title":"Falar do que está acontecendo","goal":"Usar Present Continuous",
+     "lesson":"Usamos *am/is/are + verbo-ing* para ações acontecendo agora.\n• I am studying = Estou estudando.\n• She is working = Ela está trabalhando.\n\nCompare: I study (hábito) / I am studying (agora).\n\nEXERCÍCIO: diga em inglês: “Eu estou aprendendo inglês.”"},
+    {"stage":"A2","title":"Falar sobre o passado","goal":"Usar Simple Past",
+     "lesson":"Para falar de ações concluídas no passado, usamos o *Simple Past*.\n• I worked yesterday = Trabalhei ontem.\n• I went home = Fui para casa.\n\nVerbos regulares geralmente recebem -ed. Verbos irregulares mudam: go → went.\n\nEXERCÍCIO: corrija a frase: “Yesterday I go to work.”"},
+    {"stage":"A2","title":"Planos e futuro","goal":"Usar going to e will",
+     "lesson":"Duas formas comuns de falar do futuro:\n• I am going to travel = Vou viajar (plano/intenção).\n• I will help you = Vou ajudar você (decisão/oferta ou previsão).\n\nEXERCÍCIO: escreva uma frase em inglês sobre um plano para amanhã usando *going to*."},
+    {"stage":"A2","title":"Conectar ideias","goal":"Usar and, but, because e so",
+     "lesson":"Conjunções conectam ideias:\n• and = e\n• but = mas\n• because = porque\n• so = então/por isso\n\nExemplo: I study English because I want a better job.\n\nEXERCÍCIO: una as ideias em inglês usando *because*: “I study. I want to travel.”"},
+    {"stage":"A2","title":"Comparar e explicar","goal":"Usar comparativos e dar razões",
+     "lesson":"Comparativos ajudam a comparar:\n• cheaper = mais barato\n• bigger = maior\n• more interesting = mais interessante\n\nExemplo: English is easier with practice.\n\nEXERCÍCIO: escreva uma comparação simples em inglês usando *bigger*, *smaller* ou *more interesting*."},
+    {"stage":"A2 → B1","title":"Contar uma experiência","goal":"Organizar uma narrativa curta",
+     "lesson":"Para contar uma experiência, organize: quando aconteceu, o que aconteceu e como você se sentiu.\n\nExpressões úteis: last year (ano passado), first (primeiro), then (depois), finally (finalmente).\n\nEXERCÍCIO: escreva 3 frases em inglês sobre algo que fez recentemente. Pode usar o passado simples."},
+    {"stage":"A2 → B1","title":"Expressar opinião","goal":"Dar opinião e justificá-la",
+     "lesson":"Para expressar opinião:\n• I think that... = Eu acho que...\n• In my opinion... = Na minha opinião...\n• I agree because... = Concordo porque...\n• However... = Entretanto...\n\nEXERCÍCIO: escreva sua opinião em inglês sobre aprender por música e dê uma razão."},
+    {"stage":"Preparação B1","title":"Resolver situações cotidianas","goal":"Manter uma conversa funcional",
+     "lesson":"Nesta etapa, pratique situações reais: pedir informação, explicar um problema, fazer planos e contar experiências.\n\nTente responder com frases completas e fazer uma pergunta de volta.\n\nEXERCÍCIO: imagine que está em um café. Peça uma bebida e pergunte quanto custa, em inglês."},
+    {"stage":"Preparação B1","title":"Consolidar e demonstrar autonomia","goal":"Produzir fala e escrita conectadas",
+     "lesson":"Você está chegando à etapa de consolidação. Para se aproximar de B1, precisa compreender os pontos principais de assuntos familiares e produzir textos e falas simples conectados.\n\nEXERCÍCIO: escreva um pequeno texto em inglês (5 a 8 frases) sobre sua rotina, uma experiência passada e um plano futuro. Depois, podemos fazer uma conversa curta para verificar sua prontidão."},
+]
+
 def init_learning_db() -> None:
     """Migração aditiva: não remove nem altera tabelas antigas do Charlie."""
     conn = _learning_connect()
@@ -221,6 +257,13 @@ def init_learning_db() -> None:
           id INTEGER PRIMARY KEY AUTOINCREMENT, jid TEXT NOT NULL, topic TEXT NOT NULL,
           lesson_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'sent',
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS learning_path_progress (
+          jid TEXT PRIMARY KEY, path_code TEXT NOT NULL DEFAULT 'beginner_to_b1',
+          current_unit INTEGER NOT NULL DEFAULT 0, completed_units_json TEXT NOT NULL DEFAULT '[]',
+          path_status TEXT NOT NULL DEFAULT 'active', started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
         );
         """)
@@ -323,23 +366,134 @@ def start_diagnostic(jid: str, student_name: str = "") -> str:
                 + _assessment_prompt(ASSESSMENT_SKILLS[0], "A1"))
     finally: conn.close()
 
+def _beginner_unit_message(unit_index: int, student_name: str = "") -> str:
+    unit = BEGINNER_CURRICULUM[unit_index]
+    total = len(BEGINNER_CURRICULUM)
+    greeting = f"{student_name}, " if student_name else ""
+    return (
+        f"📚 *Sua trilha: do zero ao B1*\n"
+        f"Etapa {unit_index + 1} de {total} · *{unit['stage']}*\n\n"
+        f"Olá, {greeting}vamos aprender no seu ritmo. Vou explicar em português e praticar inglês aos poucos.\n\n"
+        f"🎯 *Aula: {unit['title']}*\n"
+        f"Objetivo: {unit['goal']}.\n\n"
+        f"{unit['lesson']}\n\n"
+        "Responda ao exercício aqui mesmo. Se precisar de ajuda, escreva *DICA*. "
+        "Para pausar a trilha, escreva *PAUSAR TRILHA*."
+    )
+
+
+def _create_beginner_unit(jid: str, unit_index: int) -> int:
+    unit = BEGINNER_CURRICULUM[unit_index]
+    conn = _learning_connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO learning_lessons(jid, topic, lesson_text, status) VALUES (?, ?, ?, 'sent')",
+            (jid, f"{unit['stage']} — {unit['title']}", unit['lesson'])
+        )
+        conn.execute(
+            """INSERT INTO learning_path_progress(jid, path_code, current_unit, path_status)
+               VALUES (?, 'beginner_to_b1', ?, 'active')
+               ON CONFLICT(jid) DO UPDATE SET current_unit=excluded.current_unit,
+               path_status='active', updated_at=CURRENT_TIMESTAMP""",
+            (jid, unit_index)
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
 def start_beginner_path(jid: str, student_name: str = "") -> str:
-    """Registra entrada sem prova; a trilha completa será construída na fase pedagógica seguinte."""
+    """Inscreve o aluno na trilha estruturada Pré-A1 até preparação B1, sem prova inicial."""
     ensure_profile(jid, student_name)
     conn = _learning_connect()
     try:
-        conn.execute("UPDATE learning_profiles SET english_level='Pré-A1', level_confidence='medium', preferred_explanation='pt', profile_status='beginner', strengths_json='[]', focus_areas_json=?, skill_levels_json=?, updated_at=CURRENT_TIMESTAMP WHERE jid=?",
-                     (json.dumps(["Construir vocabulário e frases fundamentais"], ensure_ascii=False), json.dumps({k:"Pré-A1" for k in ASSESSMENT_SKILLS}, ensure_ascii=False), jid))
+        conn.execute(
+            """UPDATE learning_profiles SET english_level='Pré-A1', level_confidence='medium',
+               preferred_explanation='pt', profile_status='beginner',
+               strengths_json='[]',
+               focus_areas_json=?,
+               skill_levels_json=?, updated_at=CURRENT_TIMESTAMP WHERE jid=?""",
+            (json.dumps(["Construir vocabulário, compreensão e frases fundamentais"], ensure_ascii=False),
+             json.dumps({k:"Pré-A1" for k in ASSESSMENT_SKILLS}, ensure_ascii=False), jid)
+        )
         conn.execute("UPDATE learning_assessments SET status='cancelled' WHERE jid=? AND status='in_progress'", (jid,))
+        conn.execute("UPDATE learning_lessons SET status='cancelled' WHERE jid=? AND status IN ('sent','in_progress')", (jid,))
+        conn.execute(
+            """INSERT INTO learning_path_progress(jid, path_code, current_unit, completed_units_json, path_status)
+               VALUES (?, 'beginner_to_b1', 0, '[]', 'active')
+               ON CONFLICT(jid) DO UPDATE SET current_unit=0, completed_units_json='[]',
+               path_status='active', updated_at=CURRENT_TIMESTAMP""", (jid,)
+        )
         conn.commit()
     finally:
         conn.close()
-    return ("Perfeito! Vamos começar do absoluto zero, sem teste. 💚\n\n"
-            "Vou explicar em português e introduzir o inglês aos poucos. Não precisa ter vergonha nem saber nada antes de começar.\n\n"
-            "Nossa primeira meta é aprender a se apresentar.\n"
-            "*I am...* significa *Eu sou...* ou *Eu estou...*.\n"
-            "Exemplo: *I am Ana.* = Eu sou Ana.\n\n"
-            "Como você gostaria de ser chamado(a)? Pode responder em português.")
+    _create_beginner_unit(jid, 0)
+    return _beginner_unit_message(0, student_name)
+
+
+def get_beginner_path_status(jid: str) -> dict[str, Any] | None:
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT * FROM learning_path_progress WHERE jid=?", (jid,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["completed_units"] = json.loads(data.pop("completed_units_json") or "[]")
+        data["total_units"] = len(BEGINNER_CURRICULUM)
+        data["current"] = BEGINNER_CURRICULUM[min(int(data["current_unit"]), len(BEGINNER_CURRICULUM)-1)]
+        return data
+    finally:
+        conn.close()
+
+
+def advance_beginner_path(jid: str, student_name: str = "") -> str | None:
+    """Avança uma unidade concluída e envia a próxima; não marca avanço sem confirmação da aula."""
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT * FROM learning_path_progress WHERE jid=? AND path_status='active'", (jid,)).fetchone()
+        if not row:
+            return None
+        idx = int(row["current_unit"])
+        completed = json.loads(row["completed_units_json"] or "[]")
+        if idx not in completed:
+            completed.append(idx)
+        next_idx = idx + 1
+        if next_idx >= len(BEGINNER_CURRICULUM):
+            conn.execute(
+                "UPDATE learning_path_progress SET completed_units_json=?, path_status='completed', updated_at=CURRENT_TIMESTAMP WHERE jid=?",
+                (json.dumps(completed), jid)
+            )
+            conn.execute("UPDATE learning_profiles SET profile_status='beginner_path_completed', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (jid,))
+            conn.commit()
+            return ("🎉 *Você concluiu a trilha preparatória!*\n\n"
+                    "Isso não concede automaticamente uma certificação B1. O próximo passo é uma avaliação de prontidão "
+                    "com leitura, escrita, escuta e conversação para identificar o que já domina e o que ainda precisa praticar.")
+        conn.execute(
+            "UPDATE learning_path_progress SET completed_units_json=?, current_unit=?, updated_at=CURRENT_TIMESTAMP WHERE jid=?",
+            (json.dumps(completed), next_idx, jid)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _create_beginner_unit(jid, next_idx)
+    return "✅ Aula anterior concluída!\n\n" + _beginner_unit_message(next_idx, student_name)
+
+
+def pause_beginner_path(jid: str) -> bool:
+    conn = _learning_connect()
+    try:
+        cur = conn.execute(
+            "UPDATE learning_path_progress SET path_status='paused', updated_at=CURRENT_TIMESTAMP WHERE jid=? AND path_status='active'",
+            (jid,)
+        )
+        conn.execute("UPDATE learning_lessons SET status='paused' WHERE jid=? AND status IN ('sent','in_progress')", (jid,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 
 def start_self_level(jid: str, student_name: str = "") -> str:
     ensure_profile(jid, student_name)
@@ -1434,6 +1588,7 @@ async def charlie_webhook_message(
         or pending_entry_choice
         or beginner_mode
         or active_lesson
+        or text.strip().lower() in {"pausar trilha", "pausar meu plano", "pause my path", "retomar trilha", "continuar trilha", "retomar meu plano", "meu progresso", "progresso", "minha trilha", "meu plano"}
         or (is_audio and not is_group)
     )
     if not addressed:
@@ -1488,6 +1643,34 @@ async def charlie_webhook_message(
                 finally:
                     conn.close()
                 reply = "Não entendi a opção. Envie *1* para começar do zero, *2* para descobrir seu nível ou *3* se já souber seu nível."
+        elif text.strip().lower() in {"pausar trilha", "pausar meu plano", "pause my path"}:
+            paused = pause_beginner_path(student_jid)
+            reply = ("Trilha pausada. Quando quiser voltar, escreva *RETOMAR TRILHA*. 😊"
+                     if paused else "Não encontrei uma trilha ativa para pausar.")
+        elif text.strip().lower() in {"retomar trilha", "continuar trilha", "retomar meu plano"}:
+            path = get_beginner_path_status(student_jid)
+            if path and path.get("path_status") == "paused":
+                idx = min(int(path["current_unit"]), len(BEGINNER_CURRICULUM)-1)
+                conn = _learning_connect()
+                try:
+                    conn.execute("UPDATE learning_path_progress SET path_status='active', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (student_jid,))
+                    conn.execute("UPDATE learning_lessons SET status='cancelled' WHERE jid=? AND status='paused'", (student_jid,))
+                    conn.commit()
+                finally:
+                    conn.close()
+                _create_beginner_unit(student_jid, idx)
+                reply = "Vamos continuar de onde paramos! 💚\\n\\n" + _beginner_unit_message(idx, push_name)
+            else:
+                reply = "Você não tem uma trilha pausada. Para começar do zero, envie *!hellocharlie* e escolha a opção 1."
+        elif text.strip().lower() in {"meu progresso", "progresso", "minha trilha", "meu plano"}:
+            path = get_beginner_path_status(student_jid)
+            if path:
+                done = len(path.get("completed_units", []))
+                reply = (f"📚 *Sua trilha de inglês*\\nEtapa {min(path['current_unit']+1, path['total_units'])} de {path['total_units']}\\n"
+                         f"Concluídas: {done} · Status: {path['path_status']}\\n"
+                         f"Etapa atual: {path['current']['title']} ({path['current']['stage']})")
+            else:
+                reply = "Você ainda não iniciou a trilha. Envie *!hellocharlie* e escolha começar do zero."
         elif active_assessment:
             diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000], is_audio=is_audio)
             reply = diagnostic_reply if diagnostic_reply is not None else await generate_reply(
@@ -1504,6 +1687,11 @@ async def charlie_webhook_message(
                 )
                 if lesson_completed:
                     finish_active_lesson(int(lesson["id"]))
+                    path_status = get_beginner_path_status(student_jid)
+                    if path_status and path_status.get("path_status") == "active":
+                        next_unit_message = advance_beginner_path(student_jid, push_name)
+                        if next_unit_message:
+                            reply += "\\n\\n" + next_unit_message
             else:
                 reply = await generate_reply(
                     jid=student_jid, user_text=text[:6000], push_name=push_name
