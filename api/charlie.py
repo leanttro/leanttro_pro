@@ -998,10 +998,80 @@ async def prepare_next_plan_lesson(jid: str) -> str:
         if target['status'] == 'pending':
             conn.execute("UPDATE learning_plan_lessons SET status='in_progress',started_at=COALESCE(started_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE id=?", (target['id'],))
             conn.execute("UPDATE learning_plan_weeks SET status='in_progress',updated_at=CURRENT_TIMESTAMP WHERE id=(SELECT week_id FROM learning_plan_lessons WHERE id=?)", (target['id'],))
-        existing = conn.execute("SELECT lesson_text FROM learning_lessons WHERE plan_lesson_id=? AND status IN ('sent','in_progress') ORDER BY id DESC LIMIT 1", (target['id'],)).fetchone()
+        existing = conn.execute(
+            "SELECT id,lesson_text,lesson_state_json,required_steps_json FROM learning_lessons "
+            "WHERE plan_lesson_id=? AND status IN ('sent','in_progress') ORDER BY id DESC LIMIT 1",
+            (target['id'],),
+        ).fetchone()
         if existing:
+            # Compatibilidade com aulas criadas pela versão anterior, que salvava
+            # as cinco atividades no texto enviado. Ao retomar, reescrevemos a
+            # mensagem armazenada para mostrar somente a próxima etapa pendente.
+            try:
+                state = json.loads(existing['lesson_state_json'] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                state = {}
+            try:
+                required = json.loads(existing['required_steps_json'] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                required = []
+            if not isinstance(required, list) or not required:
+                required = ["listening", "vocabulary", "grammar", "speaking", "reading_writing"]
+
+            steps = state.get("steps") if isinstance(state.get("steps"), list) else None
+            if not steps:
+                music_row = conn.execute(
+                    "SELECT activity_json FROM music_studies WHERE plan_lesson_id=? ORDER BY id DESC LIMIT 1",
+                    (target['id'],),
+                ).fetchone()
+                if music_row and music_row['activity_json']:
+                    try:
+                        saved_activity = json.loads(music_row['activity_json'])
+                        steps = saved_activity.get("steps") if isinstance(saved_activity, dict) else None
+                        if steps:
+                            state["steps"] = steps
+                            state.setdefault("vocabulary", saved_activity.get("vocabulary", []))
+                            state.setdefault("examples", saved_activity.get("examples", []))
+                    except (TypeError, json.JSONDecodeError):
+                        steps = None
+
+            completed_ids = set(state.get("completed_step_ids") or [])
+            pending_ids = [step_id for step_id in required if step_id not in completed_ids]
+            if not pending_ids:
+                pending_ids = list(required)
+                completed_ids.clear()
+                state["completed_step_ids"] = []
+            current_id = state.get("last_step_id")
+            if current_id not in pending_ids:
+                current_id = pending_ids[0]
+            step_by_id = {str(item.get("id")): item for item in (steps or []) if isinstance(item, dict)}
+            current_step = step_by_id.get(current_id, {})
+            labels = {
+                "listening": "Listening", "vocabulary": "Vocabulário",
+                "grammar": "Gramática", "speaking": "Speaking",
+                "reading_writing": "Reading & Writing",
+            }
+            old_text = str(existing['lesson_text'] or "")
+            cut = re.search(r"(?im)^.*(?:Atividades da aula|\b1\.\s*Listening\b).*$", old_text)
+            intro_text = old_text[:cut.start()].rstrip() if cut else old_text[:1800].rstrip()
+            step_number = required.index(current_id) + 1 if current_id in required else 1
+            instruction = str(current_step.get("instruction") or "Responda à atividade desta etapa em inglês.")
+            single_step_text = (
+                intro_text + "\n\n"
+                f"*Etapa {step_number}/{len(required)} — {labels.get(current_id, current_id)}*\n"
+                f"{instruction}\n\n"
+                "Responda somente a esta atividade. Depois da correção, enviarei a próxima. 💚"
+            ).strip()[:6000]
+            state["last_step_id"] = current_id
+            state.setdefault("attempts", {})
+            state.setdefault("performance", "adequado")
+            state.setdefault("lesson_title", target['title'])
+            conn.execute(
+                "UPDATE learning_lessons SET lesson_text=?,lesson_state_json=?,required_steps_json=?,status='in_progress' WHERE id=?",
+                (single_step_text, json.dumps(state, ensure_ascii=False), json.dumps(required), int(existing['id'])),
+            )
             conn.commit()
-            return str(existing['lesson_text'])
+            return single_step_text
         conn.commit()
     finally:
         conn.close()
@@ -1063,8 +1133,18 @@ Retorne SOMENTE JSON com este formato:
     if final_challenge:
         rw = next((x for x in lesson["steps"] if x.get("id") == "reading_writing"), None)
         if rw:
-            rw["instruction"] = str(rw.get("instruction") or "") + "\n\n*Desafio final:* " + final_challenge
-            rw["success_criteria"] = str(rw.get("success_criteria") or "") + " Inclua também a resposta ao desafio final."
+            rw_instruction = str(rw.get("instruction") or "")
+            # Alguns modelos já incluem o desafio dentro da quinta etapa.
+            # Só acrescentamos quando ele realmente estiver ausente, evitando duplicação.
+            normalized_instruction = re.sub(r"\s+", " ", rw_instruction).casefold()
+            normalized_challenge = re.sub(r"\s+", " ", final_challenge).casefold()
+            if normalized_challenge and normalized_challenge not in normalized_instruction:
+                rw_instruction += "\n\n*Desafio final:* " + final_challenge
+            rw["instruction"] = rw_instruction
+            rw_criteria = str(rw.get("success_criteria") or "")
+            if "desafio final" not in rw_criteria.casefold():
+                rw_criteria += " Inclua também a resposta ao desafio final."
+            rw["success_criteria"] = rw_criteria
 
     first_step = lesson["steps"][0]
     lesson_text = (f"🎓 *Aula {int(target['lesson_number']):02d}: {target['title']}*\n"
