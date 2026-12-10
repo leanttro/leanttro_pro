@@ -311,6 +311,10 @@ def init_learning_db() -> None:
             conn.execute("ALTER TABLE learning_lessons ADD COLUMN plan_lesson_id INTEGER")
         if "completed_at" not in lesson_columns:
             conn.execute("ALTER TABLE learning_lessons ADD COLUMN completed_at TEXT")
+        if "exercise_block" not in lesson_columns:
+            conn.execute("ALTER TABLE learning_lessons ADD COLUMN exercise_block TEXT NOT NULL DEFAULT ''")
+        if "dialogue_json" not in lesson_columns:
+            conn.execute("ALTER TABLE learning_lessons ADD COLUMN dialogue_json TEXT NOT NULL DEFAULT '[]'")
         conn.commit()
     finally: conn.close()
 
@@ -462,7 +466,7 @@ def get_learning_context(jid: str) -> str:
     if current_plan:
         for week in current_plan.get("weeks", []):
             for lesson in week.get("lessons", []):
-                if lesson.get("status") in {"pending", "in_progress", "paused"}:
+                if lesson.get("status") in {"pending", "in_progress"}:
                     plan_context.append({"week":week["week_number"],"title":lesson["title"],"skill":lesson["skill"],"objective":lesson["objective"],"status":lesson["status"]})
             if len(plan_context) >= 4: break
     corrections = latest_result.get("corrections", []) if isinstance(latest_result, dict) else []
@@ -507,57 +511,21 @@ def _choose_next_level(answer: str, current_level: str) -> str:
     return LEVELS[idx]
 
 def start_diagnostic(jid: str, student_name: str = "") -> str:
-    ensure_profile(jid, student_name)
-    conn = _learning_connect()
+    ensure_profile(jid, student_name); conn = _learning_connect()
     try:
-        # Serializa a troca de modalidade e garante que exista somente uma
-        # avaliação ativa por aluno. Bancos antigos podem conter mais de uma.
-        conn.execute("BEGIN IMMEDIATE")
-        active_rows = conn.execute(
-            "SELECT * FROM learning_assessments WHERE jid=? AND status='in_progress' ORDER BY id DESC",
-            (jid,),
-        ).fetchall()
-        active = active_rows[0] if active_rows else None
-        if (active and str(active["assessment_type"] or "") == "adaptive"
-                and 0 <= int(active["current_question"]) < len(ASSESSMENT_SKILLS)):
-            # Limpa avaliações antigas que poderiam reaparecer depois que esta
-            # avaliação fosse concluída ou cancelada.
-            conn.execute(
-                "UPDATE learning_assessments SET status='cancelled' "
-                "WHERE jid=? AND status='in_progress' AND id<>?",
-                (jid, active["id"]),
-            )
-            idx = int(active["current_question"])
+        active = _active(conn, jid)
+        if active:
+            idx = min(int(active["current_question"]), len(ASSESSMENT_SKILLS)-1)
             skill = ASSESSMENT_SKILLS[idx]
             level = str(active["adaptive_level"] or "A1")
-            conn.commit()
             return "Podemos continuar de onde paramos. 😊\n\n" + _assessment_prompt(skill, level)
-
-        # Não retoma self_level como adaptive e também não deixa avaliações
-        # antigas de qualquer tipo ativas em segundo plano.
-        conn.execute(
-            "UPDATE learning_assessments SET status='cancelled' WHERE jid=? AND status='in_progress'",
-            (jid,),
-        )
-        conn.execute(
-            "INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json, adaptive_level) "
-            "VALUES (?, 'adaptive', 'in_progress', 0, '[]', 'A1')",
-            (jid,),
-        )
-        conn.execute(
-            "UPDATE learning_profiles SET profile_status='assessing', updated_at=CURRENT_TIMESTAMP WHERE jid=?",
-            (jid,),
-        )
-        conn.commit()
+        conn.execute("INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json, adaptive_level) VALUES (?, 'adaptive', 'in_progress', 0, '[]', 'A1')", (jid,))
+        conn.execute("UPDATE learning_profiles SET profile_status='assessing', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (jid,)); conn.commit()
         return ("Vamos fazer um nivelamento leve, em pequenas atividades. 💚\n"
                 "Vamos alternar vocabulário, leitura, escrita, escuta e fala. A dificuldade pode subir ou descer conforme suas respostas.\n"
                 "Você pode responder em português quando ainda não souber dizer algo em inglês. Não é uma prova e pode parar quando quiser.\n\n"
                 + _assessment_prompt(ASSESSMENT_SKILLS[0], "A1"))
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    finally: conn.close()
 
 def _beginner_unit_message(unit_index: int, student_name: str = "") -> str:
     unit = BEGINNER_CURRICULUM[unit_index]
@@ -693,14 +661,10 @@ def start_self_level(jid: str, student_name: str = "") -> str:
     ensure_profile(jid, student_name)
     conn = _learning_connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
         conn.execute("UPDATE learning_assessments SET status='cancelled' WHERE jid=? AND status='in_progress'", (jid,))
         conn.execute("INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json, adaptive_level) VALUES (?, 'self_level', 'in_progress', 0, '[]', 'A1')", (jid,))
         conn.execute("UPDATE learning_profiles SET profile_status='choosing_level', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (jid,))
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     finally:
         conn.close()
     return "Qual nível você acredita ter? Envie apenas uma opção: *A1, A2, B1, B2, C1 ou C2*. Depois faremos uma atividade curtinha para usar esse nível como ponto de partida."
@@ -833,9 +797,7 @@ Não exija inglês perfeito nem descarte respostas curtas quando elas cumprem a 
         print(f"⚠️ [Charlie] Falha ao classificar resposta do nivelamento: {exc}")
         if re.search(r"\?|\b(como|por que|porque|qual|o que|what|why|how|which)\b", answer, re.I):
             return "question"
-        # Falha temporária do classificador não deve prender o aluno em um loop.
-        # A resposta será avaliada pedagogicamente na etapa seguinte.
-        return "answer" if str(answer or "").strip() else "off_topic"
+        return "off_topic"
 
 
 async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = False, push_name: str = "") -> str | None:
@@ -879,15 +841,7 @@ async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = Fals
                     "escreva em inglês de 2 a 4 frases contando algo que você fez recentemente. "
                     "Se preferir, envie um áudio.")
 
-        # Se o próprio enunciado autoriza resposta em português, não deixe o
-        # classificador bloquear uma resposta curta válida (ex.: usually → normalmente).
-        answer_clean = str(answer or "").strip()
-        explicitly_portuguese = bool(re.search(r"responda em português|pode responder em português|em português", current_prompt, re.I))
-        looks_like_question = bool(re.search(r"\?|\b(como|por que|porque|qual|o que|what|why|how|which)\b", answer_clean, re.I))
-        if explicitly_portuguese and answer_clean and not looks_like_question:
-            message_kind = "answer"
-        else:
-            message_kind = await _classify_assessment_message(current_prompt, answer, current_skill)
+        message_kind = await _classify_assessment_message(current_prompt, answer, current_skill)
         if message_kind == "question":
             side_reply = await generate_reply(jid=jid, user_text=answer[:6000], push_name=push_name)
             return (side_reply + "\n\n💚 Voltando ao nivelamento — sua atividade continua pendente:\n" + current_prompt)
@@ -1049,9 +1003,6 @@ def is_explicit_help_request(text: str) -> bool:
         r"\bme\s+explica\b",
         r"\bnão\s+entendi\b",
         r"\bnao\s+entendi\b",
-        r"\bminha\s+d[uú]vida\b",
-        r"\btenho\s+(?:uma\s+)?d[uú]vida\b",
-        r"\bpreciso\s+de\s+ajuda\b",
     )
     return any(re.search(pattern, normalized) for pattern in patterns)
 
@@ -1140,6 +1091,40 @@ def get_active_assessment_audio(jid: str) -> str | None:
     finally:
         conn.close()
 
+def extract_final_exercise_block(lesson_text: str) -> str:
+    """Isola o exercício final para impedir que a correção use atividades anteriores."""
+    text = str(lesson_text or "")
+    # Preferir a seção explicitamente intitulada como exercício final.
+    headings = list(re.finditer(
+        r"(?im)^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*(?:\d+[).:-]?\s*)?(?:exerc[ií]cio\s+final|atividade\s+final|desafio\s+final)\b[^\n]*",
+        text,
+    ))
+    if headings:
+        start = headings[-1].start()
+        tail = text[start:]
+        next_heading = re.search(r"(?im)^\s*(?:#{1,6}\s*|\*\*\s*\d+[).:-])", tail[len(headings[-1].group(0)):])
+        if next_heading:
+            tail = tail[:len(headings[-1].group(0)) + next_heading.start()]
+        return tail.strip()[:6000]
+    # Fallback: em aulas antigas sem seção nomeada, usa o bloco final após a última
+    # ocorrência de "Sua frase própria" ou instrução de resposta final.
+    for pattern in (r"(?i)sua\s+frase\s+pr[oó]pria", r"(?i)exerc[ií]cio\s+final"):
+        matches = list(re.finditer(pattern, text))
+        if matches:
+            return text[max(0, matches[-1].start()-500):][:4000].strip()
+    return text[-3500:].strip()
+
+
+def save_lesson_dialogue(lesson_id: int, dialogue: list[dict[str, str]]) -> None:
+    conn = _learning_connect()
+    try:
+        conn.execute("UPDATE learning_lessons SET dialogue_json=? WHERE id=?",
+                     (json.dumps(dialogue[-12:], ensure_ascii=False), lesson_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def has_active_assessment(jid: str) -> bool:
     conn = _learning_connect()
     try:
@@ -1167,13 +1152,27 @@ def get_active_lesson(jid: str) -> dict[str, Any] | None:
     conn = _learning_connect()
     try:
         row = conn.execute(
-            """SELECT id, topic, lesson_text, status
+            """SELECT id, topic, lesson_text, status, exercise_block, dialogue_json
                FROM learning_lessons
                WHERE jid=? AND status IN ('sent','in_progress')
                ORDER BY id DESC LIMIT 1""",
             (jid,),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        lesson = dict(row)
+        if not lesson.get("exercise_block"):
+            lesson["exercise_block"] = extract_final_exercise_block(lesson.get("lesson_text") or "")
+            conn.execute("UPDATE learning_lessons SET exercise_block=? WHERE id=?",
+                         (lesson["exercise_block"], lesson["id"]))
+            conn.commit()
+        try:
+            lesson["dialogue"] = json.loads(lesson.get("dialogue_json") or "[]")
+            if not isinstance(lesson["dialogue"], list):
+                lesson["dialogue"] = []
+        except Exception:
+            lesson["dialogue"] = []
+        return lesson
     finally:
         conn.close()
 
@@ -1432,39 +1431,50 @@ async def generate_reply(
 async def generate_lesson_reply(
     jid: str, user_text: str, lesson: dict[str, Any], push_name: str = ""
 ) -> tuple[str, bool, str]:
-    """Continua a microaula ativa usando o exercício original como referência."""
+    """Corrige somente o exercício final da aula ativa, com diálogo isolado por aula."""
     if not CHARLIE_GROQ_API_KEY:
         raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada.")
 
-    settings, history = load_settings_and_history(jid)
+    settings, _history = load_settings_and_history(jid)
     learning_context = get_learning_context(jid)
     system = build_system_prompt(settings, push_name, learning_context)
+    exercise = str(lesson.get("exercise_block") or "").strip()
+    if not exercise:
+        exercise = extract_final_exercise_block(str(lesson.get("lesson_text") or ""))
     system += """
 
-MODO DE CONTINUIDADE DE MICROAULA PRIVADA:
-O aluno está respondendo à aula abaixo. Não comece uma conversa genérica nem crie outro nivelamento.
-Use o texto da aula e o exercício pendente como contexto obrigatório. Primeiro interprete a resposta,
-mesmo que esteja curta ou contenha erros. Diga o que acertou, corrija apenas o necessário com explicação
-breve em português e, se o exercício ainda não foi respondido corretamente/completamente, dê uma dica
-ou peça uma tentativa corrigida. Se concluiu o exercício, parabenize e proponha no máximo uma próxima
-atividade curta relacionada ao mesmo objetivo. Não diga que concluiu se a resposta não demonstrar isso.
-Quando o exercício da aula estiver realmente concluído, acrescente ao final o marcador técnico [AULA_CONCLUIDA].
-Na mesma conclusão, classifique a evidência de aprendizagem com exatamente um marcador técnico:
-[DESEMPENHO: reforco] se a resposta mostrou dificuldade importante ou precisou de muita ajuda;
-[DESEMPENHO: adequado] se demonstrou compreensão suficiente para seguir;
-[DESEMPENHO: dominio] se demonstrou domínio claro e independente.
-Não mostre esses marcadores ao aluno. Não use [AULA_CONCLUIDA] nem desempenho enquanto aguarda resposta ou correção.
+MODO DE CORREÇÃO DE UMA ATIVIDADE IDENTIFICADA:
+A fonte de verdade para a correção é EXCLUSIVAMENTE o bloco EXERCÍCIO ATUAL abaixo.
+A aula pode ter outras perguntas, exemplos e uma prática guiada anterior. IGNORE essas outras
+atividades para corrigir a resposta recebida agora. Nunca recupere frases, numeração ou gabaritos
+de outra seção da aula ou de mensagens antigas.
+Associe cada resposta numerada do aluno à questão de mesmo número deste bloco. Não renumere,
+não substitua as frases e não misture questões de atividades diferentes. Se o aluno enviou quatro
+respostas, avalie as quatro questões do exercício atual, não perguntas anteriores com a mesma numeração.
+Se houver ambiguidade legítima (por exemplo, artigo definido ou indefinido dependendo do contexto),
+explique a ambiguidade e aceite respostas gramaticalmente possíveis quando o contexto permitir.
+Se faltar contexto para decidir, pergunte em vez de inventar uma justificativa.
+Use o diálogo isolado desta aula apenas para entender tentativas e correções anteriores desta mesma
+atividade. Responda em português claro, mostrando a frase original e a correção correspondente.
+Se houver erros, peça para corrigir somente os itens incorretos; não marque a aula como concluída.
+Só use [AULA_CONCLUIDA] quando todas as questões do exercício atual tiverem sido respondidas e
+corrigidas adequadamente. Na conclusão, acrescente exatamente um marcador:
+[DESEMPENHO: reforco], [DESEMPENHO: adequado] ou [DESEMPENHO: dominio].
+Não mostre os marcadores técnicos ao aluno.
+""" + "\n\nEXERCÍCIO ATUAL (único exercício que deve ser corrigido):\n" + exercise[:6000]
 
-AULA ATIVA (fonte de verdade):
-""" + str(lesson.get("lesson_text") or "")[:12000]
+    dialogue = lesson.get("dialogue") or []
+    if not isinstance(dialogue, list):
+        dialogue = []
     messages = [{"role": "system", "content": system}]
-    messages.extend(history)
+    messages.extend([m for m in dialogue[-10:] if isinstance(m, dict) and m.get("role") in {"user", "assistant"}])
+    messages.append({"role": "user", "content": str(user_text)[:6000]})
     async with httpx.AsyncClient(timeout=45) as client:
         response = await client.post(
             CHARLIE_GROQ_API_URL,
             headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
             json={"model": CHARLIE_GROQ_MODEL, "messages": messages,
-                  "temperature": 0.35, "max_tokens": 650},
+                  "temperature": 0.2, "max_tokens": 750},
         )
     if response.status_code >= 400:
         raise RuntimeError(f"Provedor de IA HTTP {response.status_code}: {response.text[:500]}")
@@ -1472,13 +1482,17 @@ AULA ATIVA (fonte de verdade):
     if not reply:
         raise RuntimeError("O provedor de IA retornou uma resposta vazia.")
 
-    # Só encerra quando a IA identifica explicitamente que o exercício foi concluído.
-    # A resposta visível continua natural; a conclusão é conservadora por padrão.
     completed = bool(re.search(r"\[AULA_CONCLUIDA\]", reply, re.IGNORECASE))
     performance_match = re.search(r"\[DESEMPENHO:\s*(reforco|adequado|dominio)\]", reply, re.IGNORECASE)
     performance = performance_match.group(1).lower() if performance_match else "adequado"
     reply = re.sub(r"\s*\[AULA_CONCLUIDA\]\s*", "", reply, flags=re.IGNORECASE)
     reply = re.sub(r"\s*\[DESEMPENHO:\s*(?:reforco|adequado|dominio)\]\s*", "", reply, flags=re.IGNORECASE).strip()
+
+    # Persiste somente as trocas desta aula; o histórico geral do WhatsApp não entra
+    # no próximo ciclo de correção e não pode reintroduzir exercícios de outras seções.
+    dialogue.extend([{"role": "user", "content": str(user_text)[:6000]},
+                     {"role": "assistant", "content": reply[:6000]}])
+    save_lesson_dialogue(int(lesson["id"]), dialogue)
     return reply, completed, performance
 
 
@@ -1761,8 +1775,12 @@ async def charlie_student_detail(phone: str, x_charlie_panel_token: str | None =
         conn.close()
 
 
-async def _build_next_plan_lesson(jid: str) -> dict[str, Any]:
-    """Prepara a aula seguinte do plano sem depender do painel administrativo."""
+@router.post("/charlie/api/student/{phone}/lesson")
+async def charlie_start_personal_lesson(phone: str, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Envia a próxima aula pendente do plano individual ou retoma a aula interrompida."""
+    verify_panel_token(x_charlie_panel_token)
+    jid = resolve_student_jid(phone)
+    digits = re.sub(r"\D", "", jid.split("@", 1)[0])
     profile = get_profile(jid)
     if not profile:
         raise HTTPException(status_code=404, detail="Aluno sem perfil pedagógico.")
@@ -1771,62 +1789,56 @@ async def _build_next_plan_lesson(jid: str) -> dict[str, Any]:
     plan = get_learning_plan(jid)
     if not plan or plan.get("status") == "completed":
         ensure_learning_plan(jid, source="next_cycle", replace_active=True)
+        plan = get_learning_plan(jid)
     conn = _learning_connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        active = conn.execute("SELECT id,title,skill,objective,content,exercise,status FROM learning_plan_lessons WHERE jid=? AND status IN ('in_progress','paused') ORDER BY week_number,sequence_number,id LIMIT 1", (jid,)).fetchone()
-        target = active or conn.execute("SELECT id,title,skill,objective,content,exercise,status FROM learning_plan_lessons WHERE jid=? AND status='pending' ORDER BY week_number,sequence_number,id LIMIT 1", (jid,)).fetchone()
+        active = conn.execute("SELECT id,title,skill,objective,content,exercise,status FROM learning_plan_lessons WHERE jid=? AND status='in_progress' ORDER BY week_number,sequence_number LIMIT 1", (jid,)).fetchone()
+        target = active or conn.execute("SELECT id,title,skill,objective,content,exercise,status FROM learning_plan_lessons WHERE jid=? AND status='pending' ORDER BY week_number,sequence_number LIMIT 1", (jid,)).fetchone()
         if not target:
-            conn.commit()
-            return {"ok":True,"sent":False,"completed":True,"message":"O plano atual foi concluído."}
+            raise HTTPException(status_code=409, detail="O plano atual foi concluído. Gere um novo ciclo de aprendizagem.")
         target = dict(target)
-        if target['status'] in {'pending','paused'}:
+        if target['status'] == 'pending':
             conn.execute("UPDATE learning_plan_lessons SET status='in_progress',started_at=COALESCE(started_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE id=?", (target['id'],))
             conn.execute("UPDATE learning_plan_weeks SET status='in_progress',updated_at=CURRENT_TIMESTAMP WHERE id=(SELECT week_id FROM learning_plan_lessons WHERE id=?)", (target['id'],))
-        existing = conn.execute("SELECT id,lesson_text FROM learning_lessons WHERE plan_lesson_id=? AND status IN ('sent','in_progress','paused') ORDER BY id DESC LIMIT 1", (target['id'],)).fetchone()
-        resume_text = existing['lesson_text'] if existing else None
+        existing_lesson = conn.execute("SELECT id,lesson_text FROM learning_lessons WHERE plan_lesson_id=? AND status IN ('sent','in_progress') ORDER BY id DESC LIMIT 1", (target['id'],)).fetchone()
+        resume_text = existing_lesson['lesson_text'] if existing_lesson else None
         context = get_learning_context(jid)
         prompt = ("Crie a aula completa correspondente ao plano individual abaixo. Não altere o objetivo, a habilidade ou o exercício principal. "
-          "Estruture em português brasileiro e em blocos numerados e claramente identificados: 1) o que o aluno vai aprender; 2) explicação; 3) vocabulário/estrutura; 4) exemplos; 5) prática guiada; 6) um único exercício final. "
-          "Não revele a resposta do exercício final. Faça uma pergunta por vez e aguarde a resposta do aluno antes de avançar. "
-          "Diga explicitamente que ele pode escrever 'MINHA DÚVIDA' a qualquer momento e que você retomará a etapa pendente. Não transforme em nivelamento. "
+          "Estruture em português brasileiro: objetivo, explicação, exemplos adequados ao nível, prática guiada e o exercício final indicado. "
+          "Faça apenas uma pergunta/exercício final para o aluno responder. Não transforme em nivelamento. "
           f"\nAULA: {target['title']}\nHABILIDADE: {target['skill']}\nOBJETIVO: {target['objective']}\nCONTEÚDO: {target['content']}\nEXERCÍCIO: {target['exercise']}")
     finally:
         conn.close()
     if resume_text:
-        return {"ok":True,"sent":True,"resumed":True,"lesson":resume_text,"plan_lesson_id":target['id'],"title":target['title']}
-    async with httpx.AsyncClient(timeout=45) as client:
-        response = await client.post(CHARLIE_GROQ_API_URL,
-            headers={"Authorization":f"Bearer {CHARLIE_GROQ_API_KEY}","Content-Type":"application/json"},
-            json={"model":CHARLIE_GROQ_MODEL,"messages":[
-                {"role":"system","content":"Você é Charlie, professor particular de inglês. Siga fielmente o plano pedagógico e conduza uma etapa por vez."},
-                {"role":"user","content":context+"\n\n"+prompt}],"temperature":0.3,"max_tokens":1400})
-    response.raise_for_status()
-    lesson = response.json()["choices"][0]["message"]["content"].strip()
-    if not lesson:
-        raise RuntimeError("A IA retornou uma aula vazia.")
-    conn = _learning_connect()
+        try:
+            await send_via_baileys(jid, resume_text)
+            save_assistant_message(jid, resume_text)
+            return {"ok":True,"sent":True,"resumed":True,"lesson":resume_text,"plan_lesson_id":target['id'],"title":target['title']}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Não foi possível retomar a aula: {str(exc)[:300]}")
     try:
-        conn.execute("INSERT INTO learning_lessons(jid,topic,lesson_text,status,plan_lesson_id) VALUES(?,?,?,'in_progress',?)",
-                     (jid, target['title'], lesson[:12000], target['id']))
-        conn.commit()
-    finally:
-        conn.close()
-    return {"ok":True,"sent":True,"lesson":lesson,"plan_lesson_id":target['id'],"title":target['title']}
-
-
-@router.post("/charlie/api/student/{phone}/lesson")
-async def charlie_start_personal_lesson(phone: str, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
-    """Envia a próxima aula pendente do plano individual ou retoma a aula interrompida."""
-    verify_panel_token(x_charlie_panel_token)
-    jid = resolve_student_jid(phone)
-    result = await _build_next_plan_lesson(jid)
-    if result.get("sent"):
-        await send_via_baileys(jid, result["lesson"])
-        save_assistant_message(jid, result["lesson"])
-        phone_suffix = re.sub(r"\D", "", jid.split("@", 1)[0])[-4:]
-        register_event("lesson_started", f"Aula do plano enviada para final {phone_suffix}")
-    return result
+        async with httpx.AsyncClient(timeout=45) as client:
+            response = await client.post(CHARLIE_GROQ_API_URL,
+                headers={"Authorization":f"Bearer {CHARLIE_GROQ_API_KEY}","Content-Type":"application/json"},
+                json={"model":CHARLIE_GROQ_MODEL,"messages":[
+                    {"role":"system","content":"Você é Charlie, professor particular de inglês. Siga fielmente o plano pedagógico."},
+                    {"role":"user","content":context+"\n\n"+prompt}],"temperature":0.35,"max_tokens":1000})
+        response.raise_for_status()
+        lesson = response.json()["choices"][0]["message"]["content"].strip()
+        conn = _learning_connect()
+        try:
+            exercise_block = extract_final_exercise_block(lesson[:12000])
+            conn.execute("INSERT INTO learning_lessons(jid,topic,lesson_text,status,plan_lesson_id,exercise_block,dialogue_json) VALUES(?,?,?,'in_progress',?,?, '[]')",
+                         (jid, target['title'], lesson[:12000], target['id'], exercise_block))
+            conn.commit()
+        finally: conn.close()
+        await send_via_baileys(jid, lesson)
+        save_assistant_message(jid, lesson)
+        register_event("lesson_started", f"Aula do plano enviada para final {digits[-4:]}")
+        return {"ok":True,"sent":True,"lesson":lesson,"plan_lesson_id":target['id'],"title":target['title']}
+    except HTTPException: raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Não foi possível iniciar a aula: {str(exc)[:300]}")
 
 
 @router.get("/charlie/api/student/{phone}/plan")
@@ -2043,31 +2055,6 @@ async def charlie_delete_student(phone: str, x_charlie_panel_token: str | None =
     return {"ok":True,"message":"Cadastro e dados pedagógicos locais excluídos. Conversas no aplicativo WhatsApp não são apagadas."}
 
 
-def format_student_plan(jid: str) -> str:
-    """Resumo legível do plano atual para consulta pelo próprio aluno no WhatsApp."""
-    plan = get_learning_plan(jid)
-    profile = get_profile(jid) or {}
-    if not plan:
-        return "Ainda não encontrei um plano salvo. Vamos concluir seu nivelamento primeiro. 💚"
-    lines = [f"📚 *SEU PLANO DE INGLÊS — {plan.get('target_level', profile.get('english_level', ''))}*",
-             str(plan.get('title') or "Plano individual"),
-             f"Progresso: *{plan.get('lesson_completed', 0)}/{plan.get('lesson_total', 0)} aulas* ({plan.get('progress_percent', 0)}%)", ""]
-    current_added = False
-    for week in plan.get("weeks", []):
-        lines.append(f"*Semana {week.get('week_number')}: {week.get('title')}*")
-        for lesson in week.get("lessons", []):
-            status = lesson.get("status")
-            mark = "✅" if status == "completed" else ("▶️" if status == "in_progress" else ("⏸️" if status == "paused" else "▫️"))
-            lines.append(f"{mark} {lesson.get('sequence_number')}. {lesson.get('title')}")
-            if status in {"in_progress", "paused"} and not current_added:
-                lines.append(f"   _{lesson.get('objective', '')}_")
-                current_added = True
-        lines.append("")
-    lines.append("Comandos: *CONTINUAR AULA*, *PAUSAR AULA*, *REVISAR AULA 3*, *MINHA DÚVIDA* ou *MEU PLANO*.")
-    lines.append("Você pode perguntar quando quiser; a aula fica na etapa atual até você concluir a atividade. 💚")
-    return "\n".join(lines)[:8500]
-
-
 @router.post("/charlie/webhook/mensagem")
 async def charlie_webhook_message(
     payload: dict[str, Any],
@@ -2193,8 +2180,7 @@ async def charlie_webhook_message(
         or active_lesson
         or quoted_from_charlie
         or text.strip().lower().startswith("!music")
-        or bool(re.fullmatch(r"revisar aula\s+\d+", text.strip().lower()))
-        or text.strip().lower() in {"pausar trilha", "pausar meu plano", "pause my path", "retomar trilha", "continuar trilha", "retomar meu plano", "meu progresso", "progresso", "minha trilha", "meu plano", "ver plano", "continuar aula", "retomar aula", "pausar aula"}
+        or text.strip().lower() in {"pausar trilha", "pausar meu plano", "pause my path", "retomar trilha", "continuar trilha", "retomar meu plano", "meu progresso", "progresso", "minha trilha", "meu plano"}
         or (is_audio and not is_group)
     )
     if not addressed:
@@ -2212,7 +2198,6 @@ async def charlie_webhook_message(
     if not save_user_message(student_jid, stored_user_text[:6000], message_id):
         return {"ok": True, "ignored": "duplicate"}
 
-    auto_start_plan = False
     try:
         if hello_called and not text:
             conn = _learning_connect()
@@ -2246,25 +2231,6 @@ async def charlie_webhook_message(
         elif help_request:
             # Dúvidas espontâneas são respondidas sem consumir o exercício pendente.
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
-            if active_lesson:
-                pending_lesson = get_active_lesson(student_jid)
-                if pending_lesson:
-                    reply += ("\n\n💚 Sua aula *" + str(pending_lesson.get("topic", "atual")) +
-                              "* continua pausada nesta mesma atividade. Não marquei nada como concluído. "
-                              "Quando estiver pronto, escreva *CONTINUAR AULA* ou responda ao exercício pendente.")
-            elif active_assessment:
-                conn = _learning_connect()
-                try:
-                    pending = _active(conn, student_jid)
-                    if pending:
-                        if pending['assessment_type'] == 'self_level':
-                            pending_prompt = ("Envie apenas seu nível: A1, A2, B1, B2, C1 ou C2." if int(pending['current_question']) == 0 else "Escreva em inglês de 2 a 4 frases sobre algo que fez recentemente.")
-                        else:
-                            pending_skill = ASSESSMENT_SKILLS[min(int(pending['current_question']), len(ASSESSMENT_SKILLS)-1)]
-                            pending_prompt = _assessment_prompt(pending_skill, str(pending['adaptive_level'] or 'A1'))
-                        reply += "\n\n💚 Sua etapa do nivelamento continua pendente; não avancei. Quando quiser, responda: \n" + pending_prompt
-                finally:
-                    conn.close()
         elif pending_entry_choice:
             choice = text.strip().lower()
             conn = _learning_connect()
@@ -2286,55 +2252,6 @@ async def charlie_webhook_message(
                 finally:
                     conn.close()
                 reply = "Não entendi a opção. Envie *1* para começar do zero, *2* para descobrir seu nível ou *3* se já souber seu nível."
-        elif text.strip().lower() in {"meu plano", "ver plano", "meu progresso", "progresso"}:
-            reply = format_student_plan(student_jid)
-        elif re.fullmatch(r"revisar aula\s+\d+", text.strip().lower()):
-            lesson_number = int(re.search(r"(\d+)$", text.strip()).group(1))
-            plan = get_learning_plan(student_jid)
-            ordered = [lesson for week in (plan or {}).get("weeks", []) for lesson in week.get("lessons", [])]
-            if not (1 <= lesson_number <= len(ordered)):
-                reply = f"Não encontrei a aula {lesson_number}. Consulte *MEU PLANO* para ver os números disponíveis."
-            else:
-                chosen = ordered[lesson_number - 1]
-                conn = _learning_connect()
-                try:
-                    conn.execute("UPDATE learning_plan_lessons SET status='paused',updated_at=CURRENT_TIMESTAMP WHERE jid=? AND status='in_progress'", (student_jid,))
-                    conn.execute("UPDATE learning_lessons SET status='paused' WHERE jid=? AND status IN ('sent','in_progress')", (student_jid,))
-                    conn.execute("UPDATE learning_plan_lessons SET status='in_progress',started_at=COALESCE(started_at,CURRENT_TIMESTAMP),completed_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND jid=?", (chosen['id'],student_jid))
-                    conn.commit()
-                finally:
-                    conn.close()
-                replay = await _build_next_plan_lesson(student_jid)
-                reply = (f"🔁 Vamos revisar *Aula {lesson_number}: {chosen['title']}*. Seu histórico anterior foi preservado.\n\n" + replay.get("lesson", "Não foi possível abrir a aula agora."))
-        elif text.strip().lower() == "pausar aula":
-            conn = _learning_connect()
-            try:
-                row = conn.execute("SELECT id,plan_lesson_id FROM learning_lessons WHERE jid=? AND status IN ('sent','in_progress') ORDER BY id DESC LIMIT 1", (student_jid,)).fetchone()
-                if row:
-                    conn.execute("UPDATE learning_lessons SET status='paused' WHERE id=?", (row['id'],))
-                    if row['plan_lesson_id']:
-                        conn.execute("UPDATE learning_plan_lessons SET status='paused',updated_at=CURRENT_TIMESTAMP WHERE id=?", (row['plan_lesson_id'],))
-                    conn.commit()
-                    reply = "Aula pausada. Seu progresso e a atividade pendente foram preservados. Quando quiser, escreva *CONTINUAR AULA*. 💚"
-                else:
-                    reply = "Não encontrei uma aula ativa para pausar. Consulte *MEU PLANO* para ver seu curso."
-            finally:
-                conn.close()
-        elif text.strip().lower() in {"continuar aula", "retomar aula"}:
-            result_lesson = await _build_next_plan_lesson(student_jid)
-            if result_lesson.get("sent"):
-                reply = "Vamos continuar exatamente de onde paramos. 💚\n\n" + result_lesson['lesson']
-                # A mensagem será enviada pelo fluxo normal do webhook.
-                conn = _learning_connect()
-                try:
-                    if result_lesson.get("plan_lesson_id"):
-                        conn.execute("UPDATE learning_lessons SET status='in_progress' WHERE jid=? AND plan_lesson_id=? AND status='paused'", (student_jid, result_lesson['plan_lesson_id']))
-                        conn.execute("UPDATE learning_plan_lessons SET status='in_progress',updated_at=CURRENT_TIMESTAMP WHERE id=?", (result_lesson['plan_lesson_id'],))
-                        conn.commit()
-                finally:
-                    conn.close()
-            else:
-                reply = result_lesson.get("message", "Não encontrei uma aula para retomar.")
         elif text.strip().lower() in {"pausar trilha", "pausar meu plano", "pause my path"}:
             paused = pause_beginner_path(student_jid)
             reply = ("Trilha pausada. Quando quiser voltar, escreva *RETOMAR TRILHA*. 😊"
@@ -2368,12 +2285,6 @@ async def charlie_webhook_message(
             reply = diagnostic_reply if diagnostic_reply is not None else await generate_reply(
                 jid=student_jid, user_text=text[:6000], push_name=push_name
             )
-            # O nivelamento concluído já cria/salva o plano. A primeira aula
-            # começa automaticamente, sem depender do botão do painel.
-            auto_start_plan = (not has_active_assessment(student_jid)
-                               and bool(get_profile(student_jid))
-                               and get_profile(student_jid).get("profile_status") == "active"
-                               and get_learning_plan(student_jid) is not None)
         elif active_lesson:
             # Retoma explicitamente a microaula enviada pelo painel, não apenas
             # o histórico genérico da conversa.
@@ -2386,7 +2297,6 @@ async def charlie_webhook_message(
                 if lesson_completed:
                     finish_active_lesson(int(lesson["id"]))
                     sync_plan_lesson_completion(int(lesson["id"]), lesson_performance)
-                    auto_start_plan = bool(lesson.get("plan_lesson_id"))
                     path_status = get_beginner_path_status(student_jid)
                     if path_status and path_status.get("path_status") == "active":
                         next_unit_message = advance_beginner_path(student_jid, push_name)
@@ -2421,22 +2331,6 @@ async def charlie_webhook_message(
             audio_bytes=speech_audio,
         )
         save_assistant_message(student_jid, reply)
-        if auto_start_plan and not is_group:
-            try:
-                # Prepara primeiro a aula (e um eventual novo ciclo) e então
-                # envia o plano atualizado antes do conteúdo da aula.
-                next_lesson = await _build_next_plan_lesson(student_jid)
-                plan_message = format_student_plan(student_jid)
-                await send_via_baileys(student_jid, plan_message)
-                save_assistant_message(student_jid, plan_message)
-                if next_lesson.get("sent"):
-                    await send_via_baileys(student_jid, "\n📘 *Próxima etapa do seu plano — vamos começar!*\n\n" + next_lesson["lesson"])
-                    save_assistant_message(student_jid, next_lesson["lesson"])
-                elif next_lesson.get("completed"):
-                    await send_via_baileys(student_jid, "🎉 Você concluiu todas as aulas deste ciclo! Seu plano está salvo. Em breve podemos montar o próximo ciclo com base na sua evolução.")
-            except Exception as auto_exc:
-                print(f"⚠️ [Charlie] Não foi possível iniciar automaticamente a aula: {auto_exc}")
-                register_event("auto_lesson_start_error", str(auto_exc)[:300])
         if is_group:
             register_event("group_message_replied", f"Turma {group.get('display_name')} | aluno {student_jid}")
             return {"ok": True, "replied": True, "student": student_jid, "group": group_jid}
