@@ -510,11 +510,20 @@ def start_diagnostic(jid: str, student_name: str = "") -> str:
     ensure_profile(jid, student_name); conn = _learning_connect()
     try:
         active = _active(conn, jid)
-        if active:
+        if active and str(active["assessment_type"] or "") == "adaptive":
             idx = min(int(active["current_question"]), len(ASSESSMENT_SKILLS)-1)
             skill = ASSESSMENT_SKILLS[idx]
             level = str(active["adaptive_level"] or "A1")
             return "Podemos continuar de onde paramos. 😊\n\n" + _assessment_prompt(skill, level)
+
+        # Nunca retomar um fluxo incompatível (por exemplo, self_level) como se
+        # fosse o diagnóstico adaptativo da opção 2. Isso fazia o aluno receber
+        # uma atividade de vocabulário, mas o processador exigir A1-C2.
+        if active:
+            conn.execute(
+                "UPDATE learning_assessments SET status='cancelled' WHERE id=? AND status='in_progress'",
+                (active["id"],)
+            )
         conn.execute("INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json, adaptive_level) VALUES (?, 'adaptive', 'in_progress', 0, '[]', 'A1')", (jid,))
         conn.execute("UPDATE learning_profiles SET profile_status='assessing', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (jid,)); conn.commit()
         return ("Vamos fazer um nivelamento leve, em pequenas atividades. 💚\n"
