@@ -879,6 +879,14 @@ async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = Fals
                     "Se preferir, envie um áudio.")
 
         message_kind = await _classify_assessment_message(current_prompt, answer, current_skill)
+        # Em respostas por áudio, o Whisper já converteu a fala em texto. O classificador
+        # textual pode considerar uma transcrição longa, hesitante ou com erros como
+        # off_topic, embora ela seja uma tentativa legítima de responder à atividade.
+        # Não descartamos áudio por esse falso negativo: dúvidas explícitas continuam
+        # sendo tratadas como perguntas; as demais transcrições seguem para avaliação.
+        if is_audio and message_kind == "off_topic":
+            print("ℹ️ [Charlie] Transcrição de áudio preservada como tentativa do nivelamento.")
+            message_kind = "answer"
         if message_kind == "question":
             side_reply = await generate_reply(jid=jid, user_text=answer[:6000], push_name=push_name)
             return (side_reply + "\n\n💚 Voltando ao nivelamento — sua atividade continua pendente:\n" + current_prompt)
@@ -2094,14 +2102,21 @@ async def charlie_webhook_message(
 
     if is_audio:
         try:
+            # Nas atividades de compreensão, o aluno pode responder em português;
+            # na etapa de fala, a resposta esperada é em inglês.
             expected_language = None
             assessment_conn = _learning_connect()
             try:
                 active_audio_assessment = _active(assessment_conn, student_jid)
-                if active_audio_assessment and str(active_audio_assessment["assessment_type"] or "") != "self_level":
+                if active_audio_assessment:
+                    assessment_type = str(active_audio_assessment["assessment_type"] or "")
                     skill_index = int(active_audio_assessment["current_question"])
-                    if 0 <= skill_index < len(ASSESSMENT_SKILLS) and ASSESSMENT_SKILLS[skill_index] == "speaking":
-                        expected_language = "en"
+                    if assessment_type == "self_level":
+                        expected_language = "en" if skill_index >= 1 else "pt"
+                    elif 0 <= skill_index < len(ASSESSMENT_SKILLS):
+                        expected_language = (
+                            "en" if ASSESSMENT_SKILLS[skill_index] == "speaking" else "pt"
+                        )
             finally:
                 assessment_conn.close()
             raw_text = await transcribe_charlie_audio(
