@@ -190,6 +190,79 @@ async function transcreverAudio(buffer, mime, usuarioId) {
     return (data.texto || '').trim()
 }
 
+// O Charlie recebe o binário do áudio para transcrever no módulo charlie.py.
+// O fluxo de transcrição do Prospector permanece separado e inalterado.
+async function encaminharAudioCharlie({ sock, msg, buffer, mime, remoteJid, pushName }) {
+    if (!CHARLIE_WEBHOOK_URL || !CHARLIE_WEBHOOK_TOKEN) {
+        console.error('❌ Charlie: webhook/token ausente; áudio não encaminhado.')
+        return
+    }
+
+    const payload = {
+        remoteJid,
+        pushName,
+        fromMe: false,
+        messageId: msg.key?.id || null,
+        audioBase64: buffer.toString('base64'),
+        audioMime: (mime || 'audio/ogg').split(';')[0]
+    }
+
+    if (remoteJid.endsWith('@g.us')) {
+        let participantJid = msg.key.participant
+            || msg.key.participantPn
+            || msg.key.remoteJidAlt
+            || ''
+        if (participantJid && participantJid.endsWith('@lid')) {
+            try {
+                const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(participantJid)
+                if (pn && pn.endsWith('@s.whatsapp.net')) participantJid = pn
+            } catch (e) {}
+        }
+        if (!participantJid) {
+            console.log(`⚠️ Charlie: áudio em grupo sem participante identificado (${remoteJid}).`)
+            return
+        }
+        try {
+            const metadata = await sock.groupMetadata(remoteJid)
+            if (!isConnectedAdmin(metadata, sock)) {
+                console.log(`⛔ Charlie suspenso: número conectado não é admin em ${remoteJid}.`)
+                return
+            }
+        } catch (e) {
+            console.error('❌ Charlie: não foi possível validar administração do grupo:', e.message)
+            return
+        }
+        payload.groupJid = remoteJid
+        payload.participantJid = participantJid
+    } else {
+        let phoneJid = remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : null
+        if (remoteJid.endsWith('@lid')) {
+            let viaRepo = null
+            try {
+                viaRepo = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid)
+            } catch (e) {}
+            const candidate = msg.key.remoteJidAlt || msg.key.senderPn || msg.key.participantPn || viaRepo || lidMap[remoteJid]
+            if (candidate && candidate.endsWith('@s.whatsapp.net')) {
+                phoneJid = candidate
+                lidMap[remoteJid] = candidate
+            }
+        }
+        if (!phoneJid) {
+            console.log(`⚠️ Charlie: não foi possível resolver o telefone do áudio privado ${remoteJid}.`)
+            return
+        }
+        payload.remoteJid = phoneJid
+        payload.phoneJid = phoneJid
+    }
+
+    await axios.post(CHARLIE_WEBHOOK_URL, payload, {
+        timeout: 120000,
+        maxBodyLength: 50 * 1024 * 1024,
+        headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
+    })
+    console.log(`🎤 Áudio encaminhado ao Charlie para transcrição | ${payload.remoteJid}`)
+}
+
 let sockGlobal
 let currentSock = null
 
@@ -585,6 +658,15 @@ async function _conectar() {
                     mediaType: 'audio',
                     mediaBase64: `data:${mime};base64,${base64}`
                 })
+
+                // Charlie: encaminha o áudio original para transcrição pedagógica.
+                if (WHATSAPP_ROLE === 'charlie' && !fromMe) {
+                    try {
+                        await encaminharAudioCharlie({ sock, msg, buffer, mime, remoteJid, pushName })
+                    } catch (e) {
+                        console.error('❌ Charlie: falha ao encaminhar áudio:', e.response?.data || e.message)
+                    }
+                }
 
                 // Transcrição automática: somente Prospector, privado.
                 if (WHATSAPP_ROLE === 'prospector' && !remoteJid.endsWith('@g.us') && TRANSCREVER_AUDIOS && !fromMe && !audiosJaTratados.has(msg.key.id)) {
@@ -1109,7 +1191,7 @@ app.post('/disparar', async (req, res) => {
 
 app.post('/ia-responder', async (req, res) => {
     try {
-        const { number, message, quotedMessageId } = req.body
+        const { number, message, quotedMessageId, audioBase64, audioMime } = req.body
 
         if (!sockGlobal) {
             return res.status(503).json({ error: "WhatsApp não conectado." })
@@ -1151,9 +1233,34 @@ app.post('/ia-responder', async (req, res) => {
             fromMe: true
         })
 
-        console.log(`🤖 IA Vendedora respondeu para: ${number}`)
+        let audioSent = false
+        if (audioBase64) {
+            try {
+                const audioBuffer = Buffer.from(String(audioBase64), 'base64')
+                if (!audioBuffer.length || audioBuffer.length > 24 * 1024 * 1024) {
+                    throw new Error('Áudio vazio ou maior que 24 MB.')
+                }
+                await sockGlobal.sendMessage(jid, {
+                    audio: audioBuffer,
+                    mimetype: audioMime || 'audio/mpeg',
+                    ptt: false
+                })
+                audioSent = true
+                io.emit('nova_mensagem', {
+                    remoteJid: jid,
+                    text: '🔊 Charlie enviou uma resposta em áudio.',
+                    fromMe: true,
+                    mediaType: 'audio'
+                })
+            } catch (audioError) {
+                // A mensagem escrita já foi entregue; falha no áudio não deve desfazer a resposta.
+                console.error('⚠️ Falha ao enviar áudio do Charlie:', audioError.message)
+            }
+        }
 
-        res.status(200).json({ status: "success" })
+        console.log(`🤖 IA respondeu para: ${number}${audioSent ? ' (com áudio)' : ''}`)
+
+        res.status(200).json({ status: "success", audioSent })
 
     } catch (error) {
         console.error("Erro no /ia-responder:", error)
