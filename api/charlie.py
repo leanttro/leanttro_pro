@@ -1929,6 +1929,10 @@ async def charlie_webhook_message(
     raw_text = str(payload.get("text") or "").strip()
     audio_base64 = str(payload.get("audioBase64") or "").strip()
     is_audio = bool(audio_base64)
+    # A referência só é confiável porque o relay Baileys confirma que o
+    # stanzaId citado pertence a uma mensagem enviada pela sessão do Charlie.
+    quoted_from_charlie = payload.get("quotedFromCharlie") is True
+    quoted_message_text = str(payload.get("quotedMessageText") or "").strip()[:2500]
     if not raw_text and not is_audio:
         return {"ok": True, "ignored": "not_text_or_audio"}
 
@@ -2009,6 +2013,7 @@ async def charlie_webhook_message(
         or pending_entry_choice
         or beginner_mode
         or active_lesson
+        or quoted_from_charlie
         or text.strip().lower().startswith("!music")
         or text.strip().lower() in {"pausar trilha", "pausar meu plano", "pause my path", "retomar trilha", "continuar trilha", "retomar meu plano", "meu progresso", "progresso", "minha trilha", "meu plano"}
         or (is_audio and not is_group)
@@ -2020,6 +2025,11 @@ async def charlie_webhook_message(
     init_charlie_db()
     ensure_profile(student_jid, push_name)
     stored_user_text = (f"[Resposta enviada por áudio; transcrição]: {text or raw_text}" if is_audio else (text or raw_text))
+    if quoted_from_charlie and quoted_message_text:
+        stored_user_text = (
+            f"[O aluno respondeu citando esta mensagem do Charlie: {quoted_message_text}]\n"
+            + stored_user_text
+        )
     if not save_user_message(student_jid, stored_user_text[:6000], message_id):
         return {"ok": True, "ignored": "duplicate"}
 
