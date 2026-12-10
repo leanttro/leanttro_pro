@@ -1058,27 +1058,27 @@ Retorne SOMENTE JSON com este formato:
     except Exception as exc:
         raise RuntimeError(f"A IA não retornou a estrutura pedagógica esperada: {exc}")
 
-    def as_bullets(items):
-        return "\n".join("• " + str(x) for x in items or [])
-    vocab_text = "\n".join(f"• *{x.get('word','')}* — {x.get('meaning_pt','')}\n  Ex.: {x.get('example','')}" for x in lesson.get("vocabulary", []) if isinstance(x, dict))
-    step_text = "\n\n".join(f"*{i+1}. {x.get('skill', x['id'])}*\n{x.get('instruction','')}\n*Como concluir:* {x.get('success_criteria','')}" for i,x in enumerate(lesson['steps']))
-    # O desafio final é parte da quinta etapa para não virar uma atividade solta sem controle de conclusão.
+    # O desafio final pertence à quinta etapa, sem criar uma sexta atividade.
     final_challenge = str(lesson.get("final_challenge") or "").strip()
     if final_challenge:
         rw = next((x for x in lesson["steps"] if x.get("id") == "reading_writing"), None)
         if rw:
             rw["instruction"] = str(rw.get("instruction") or "") + "\n\n*Desafio final:* " + final_challenge
             rw["success_criteria"] = str(rw.get("success_criteria") or "") + " Inclua também a resposta ao desafio final."
-        step_text = "\n\n".join(f"*{i+1}. {x.get('skill', x['id'])}*\n{x.get('instruction','')}\n*Como concluir:* {x.get('success_criteria','')}" for i,x in enumerate(lesson['steps']))
+
+    first_step = lesson["steps"][0]
     lesson_text = (f"🎓 *Aula {int(target['lesson_number']):02d}: {target['title']}*\n"
         f"Semana {target['week_number']} · Nível {plan.get('target_level','A1')} · {PLAN_SKILL_LABELS.get(target['skill'],target['skill'])}\n\n"
         f"🎵 *Música da aula: {song} — {artist}*\nTema: {music_theme}\n{lesson['music'].get('listening_instruction','Ouça a gravação oficial.')}\n"
-        "Não reproduzimos letras protegidas; trabalharemos com vocabulário e atividades originais.\n\n"
-        f"🎯 *Objetivo*\n{lesson.get('intro','')}\n\n📘 *Explicação*\n{lesson.get('explanation','')}\n\n"
-        f"🧩 *Exemplos*\n{as_bullets(lesson.get('examples'))}\n\n📚 *Vocabulário*\n{vocab_text}\n\n"
-        f"🎧🗣️📖✍️ *Atividades da aula*\n{step_text}\n\n"
-        "Vamos fazer uma etapa por vez. Você pode responder por texto ou áudio quando eu pedir. Eu vou corrigir, explicar e acompanhar cada etapa até concluir a aula. 💚")[:12000]
-    state = {"completed_step_ids": [], "attempts": {}, "last_step_id": "listening", "performance": "adequado"}
+        "Não reproduzimos letras protegidas; trabalharemos com atividades originais.\n\n"
+        f"🎯 *Objetivo*\n{lesson.get('intro','')}\n\n"
+        f"📘 *Ponto de estudo*\n{lesson.get('explanation','')}\n\n"
+        f"*Etapa 1/5 — {first_step.get('skill','Listening')}*\n{first_step.get('instruction','')}\n\n"
+        "Responda somente a esta atividade. Depois da correção, enviarei a próxima. 💚")[:6000]
+    # Guardamos todas as instruções no estado, mas só enviamos uma etapa por mensagem.
+    state = {"completed_step_ids": [], "attempts": {}, "last_step_id": "listening", "performance": "adequado",
+             "steps": lesson["steps"], "lesson_title": lesson.get("title", target['title']),
+             "vocabulary": lesson.get("vocabulary", []), "examples": lesson.get("examples", [])}
     conn = _learning_connect()
     try:
         conn.execute("INSERT INTO learning_lessons(jid,topic,lesson_text,status,plan_lesson_id,lesson_state_json,required_steps_json) VALUES(?,?,?,'in_progress',?,?,?)",
@@ -1559,7 +1559,7 @@ def get_active_lesson(jid: str) -> dict[str, Any] | None:
     conn = _learning_connect()
     try:
         row = conn.execute(
-            """SELECT id, topic, lesson_text, status, lesson_state_json, required_steps_json
+            """SELECT id, topic, lesson_text, status, plan_lesson_id, lesson_state_json, required_steps_json
                FROM learning_lessons
                WHERE jid=? AND status IN ('sent','in_progress')
                ORDER BY id DESC LIMIT 1""",
@@ -1824,80 +1824,122 @@ async def generate_reply(
 async def generate_lesson_reply(
     jid: str, user_text: str, lesson: dict[str, Any], push_name: str = "", is_audio: bool = False
 ) -> tuple[str, bool, str, dict[str, Any]]:
-    """Avalia a etapa atual, persiste evidências e só conclui após as cinco etapas."""
+    """Avalia uma única etapa por vez e só envia a próxima após aprovação."""
     try:
         state = json.loads(lesson.get("lesson_state_json") or "{}")
         required = json.loads(lesson.get("required_steps_json") or "[]")
     except (TypeError, json.JSONDecodeError):
         state, required = {}, []
-    # Compatibilidade com aulas antigas já iniciadas antes desta atualização.
-    if not required:
-        if not CHARLIE_GROQ_API_KEY:
-            raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada.")
-        settings, history = load_settings_and_history(jid)
-        system = build_system_prompt(settings, push_name, get_learning_context(jid)) + """
-Você está corrigindo uma aula antiga sem estado estruturado. Compare a mensagem atual com o exercício correto, identifique exatamente o erro, explique e faça uma pergunta objetiva para concluir. Não repita respostas anteriores. Ao concluir todos os exercícios, inclua [AULA_CONCLUIDA] e um marcador [DESEMPENHO: reforco|adequado|dominio].""" + str(lesson.get("lesson_text") or "")[:10000]
-        async with httpx.AsyncClient(timeout=50) as client:
-            response = await client.post(CHARLIE_GROQ_API_URL, headers={"Authorization":f"Bearer {CHARLIE_GROQ_API_KEY}","Content-Type":"application/json"}, json={"model":CHARLIE_GROQ_MODEL,"messages":[{"role":"system","content":system}]+history,"temperature":0.2,"max_tokens":750})
-        response.raise_for_status()
-        reply=response.json().get("choices",[{}])[0].get("message",{}).get("content","").strip()
-        completed=bool(re.search(r"\[AULA_CONCLUIDA\]",reply,re.I))
-        pm=re.search(r"\[DESEMPENHO:\s*(reforco|adequado|dominio)\]",reply,re.I)
-        performance=pm.group(1).lower() if pm else "adequado"
-        reply=re.sub(r"\s*\[AULA_CONCLUIDA\]\s*|\s*\[DESEMPENHO:\s*(?:reforco|adequado|dominio)\]\s*","",reply,flags=re.I).strip()
-        return reply,completed,performance,state
 
+    # Recupera as instruções de aulas já iniciadas antes desta atualização.
+    steps = state.get("steps") if isinstance(state.get("steps"), list) else None
+    if not steps and lesson.get("plan_lesson_id"):
+        conn = _learning_connect()
+        try:
+            row = conn.execute(
+                "SELECT activity_json FROM music_studies WHERE plan_lesson_id=? ORDER BY id DESC LIMIT 1",
+                (lesson["plan_lesson_id"],),
+            ).fetchone()
+            if row and row["activity_json"]:
+                saved_activity = json.loads(row["activity_json"])
+                steps = saved_activity.get("steps") if isinstance(saved_activity, dict) else None
+                if steps:
+                    state["steps"] = steps
+                    state.setdefault("vocabulary", saved_activity.get("vocabulary", []))
+                    state.setdefault("examples", saved_activity.get("examples", []))
+        except Exception as exc:
+            register_event("lesson_step_restore_error", str(exc)[:250])
+        finally:
+            conn.close()
+
+    if not required:
+        required = ["listening", "vocabulary", "grammar", "speaking", "reading_writing"]
     completed_ids = set(state.get("completed_step_ids") or [])
     pending = [x for x in required if x not in completed_ids]
     if not pending:
-        return "Esta aula já está concluída. Seu progresso está salvo! 💚", True, state.get("performance","adequado"), state
+        return "Esta aula já está concluída. Seu progresso está salvo! 💚", True, state.get("performance", "adequado"), state
+
     current_id = state.get("last_step_id") if state.get("last_step_id") in pending else pending[0]
-    step_labels = {"listening":"Listening (escuta)","vocabulary":"Vocabulário","grammar":"Gramática","speaking":"Speaking (fala)","reading_writing":"Reading & Writing (leitura e escrita)"}
+    step_labels = {
+        "listening": "Listening (escuta)", "vocabulary": "Vocabulário", "grammar": "Gramática",
+        "speaking": "Speaking (fala)", "reading_writing": "Reading & Writing (leitura e escrita)"
+    }
+    step_by_id = {str(x.get("id")): x for x in (steps or []) if isinstance(x, dict)}
+    current_step = step_by_id.get(current_id, {})
     settings, history = load_settings_and_history(jid)
     system = build_system_prompt(settings, push_name, get_learning_context(jid)) + """
-Você é um professor de inglês rigoroso, gentil e específico. Corrija SOMENTE com base na resposta mais recente e na etapa indicada. Não copie respostas anteriores, não elogie resposta errada como correta e não misture atividades.
-Retorne SOMENTE JSON válido neste formato:
-{"feedback_pt":"correção clara em português, citando a resposta do aluno e mostrando forma correta e motivo","completed_current_step":true,"performance":"reforco|adequado|dominio","next_prompt":"instrução objetiva da próxima etapa, se houver","audio_evidence":"audio|text"}
-Regras: marque completed_current_step=true apenas se a resposta atual demonstrar o critério da etapa. Se a etapa for speaking e o aluno respondeu por TEXTO, não conte como evidência de fala; aceite como prática escrita alternativa, mas peça um áudio curto para concluir speaking. Se a etapa for listening, avalie a compreensão demonstrada, não a capacidade de repetir a instrução. Se houver erro, explique exatamente o erro e dê uma nova tentativa simples. Não considere uma resposta de outra etapa como conclusão da etapa atual. Seja honesto, não invente avaliação de pronúncia: a transcrição de áudio não mede fonemas nem sotaque.
+Você é um professor de inglês rigoroso, gentil e específico. Corrija SOMENTE a resposta mais recente para a etapa atual. Não misture atividades e não aprove uma resposta que não atende ao critério.
+Retorne SOMENTE JSON válido:
+{"feedback_pt":"correção clara em português, citando o erro e mostrando a forma correta e o motivo","completed_current_step":true,"performance":"reforco|adequado|dominio","audio_evidence":"audio|text"}
+Regras: completed_current_step=true somente quando a resposta cumprir o critério. Em speaking, texto nunca comprova fala: solicite áudio. Em listening, avalie compreensão. Se houver erro ou resposta incompleta, explique e peça nova tentativa da MESMA etapa. Não revele gabarito antes da tentativa. Não invente avaliação de pronúncia a partir de transcrição.
 """
     user_context = {
-        "lesson": str(lesson.get("lesson_text") or "")[:10000],
-        "required_step_ids": required,
-        "completed_step_ids": sorted(completed_ids),
+        "lesson_title": state.get("lesson_title") or lesson.get("topic", "Aula de inglês"),
+        "lesson_context": str(lesson.get("lesson_text") or "")[:2500],
         "current_step_id": current_id,
-        "current_step_label": step_labels.get(current_id,current_id),
+        "current_step_label": step_labels.get(current_id, current_id),
+        "current_step_instruction": str(current_step.get("instruction") or "Instrução não disponível; peça uma resposta curta relacionada à etapa."),
+        "current_step_success_criteria": str(current_step.get("success_criteria") or "Demonstrar o objetivo da etapa."),
+        "current_step_audio_script": str(current_step.get("audio_script") or ""),
         "current_user_message": user_text[:4000],
         "received_as_audio": bool(is_audio),
-        "already_completed": sorted(completed_ids),
+        "completed_step_ids": [x for x in required if x in completed_ids],
     }
-    async with httpx.AsyncClient(timeout=50) as client:
-        response = await client.post(CHARLIE_GROQ_API_URL, headers={"Authorization":f"Bearer {CHARLIE_GROQ_API_KEY}","Content-Type":"application/json"}, json={"model":CHARLIE_GROQ_MODEL,"messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(user_context,ensure_ascii=False)}],"temperature":0.1,"max_tokens":650,"response_format":{"type":"json_object"}})
-    response.raise_for_status()
-    result=json.loads(response.json()["choices"][0]["message"]["content"])
-    feedback=str(result.get("feedback_pt") or "Recebi sua resposta, mas preciso que você tente novamente para conseguir avaliar esta etapa.")[:2500]
-    performance=str(result.get("performance") or "adequado").lower()
-    if performance not in {"reforco","adequado","dominio"}: performance="adequado"
+    try:
+        async with httpx.AsyncClient(timeout=50) as client:
+            response = await client.post(
+                CHARLIE_GROQ_API_URL,
+                headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
+                json={"model": CHARLIE_GROQ_MODEL,
+                      "messages": [{"role": "system", "content": system},
+                                   {"role": "user", "content": json.dumps(user_context, ensure_ascii=False)}],
+                      "temperature": 0.1, "max_tokens": 650, "response_format": {"type": "json_object"}},
+            )
+            if response.is_error:
+                detail = response.text[:500].replace("\n", " ")
+                raise RuntimeError(f"Groq HTTP {response.status_code}: {detail}")
+            payload = response.json()
+            content = payload.get("choices", [{}])[0].get("message", {}).get("content")
+            if not content:
+                raise RuntimeError("Groq retornou resposta vazia para a avaliação.")
+            result = json.loads(content)
+    except Exception as exc:
+        register_event("lesson_evaluation_error", f"{type(exc).__name__}: {str(exc)}"[:500])
+        raise
+
+    feedback = str(result.get("feedback_pt") or "Não consegui identificar uma resposta suficiente. Tente novamente esta mesma atividade.")[:2500]
+    performance = str(result.get("performance") or "adequado").lower()
+    if performance not in {"reforco", "adequado", "dominio"}:
+        performance = "adequado"
     step_done = result.get("completed_current_step") is True
     if current_id == "speaking" and not is_audio:
         step_done = False
-        feedback += "\n\nPara concluir a etapa de fala, envie um áudio curto respondendo em inglês. Por texto eu consigo avaliar sua escrita, mas não sua fala ou pronúncia."
-    attempts=state.setdefault("attempts",{})
-    attempts[current_id]=int(attempts.get(current_id,0))+1
+        feedback += "\n\nPara concluir a etapa de fala, envie um áudio curto respondendo em inglês. Por texto posso corrigir sua escrita, mas não comprovar sua fala."
+
+    attempts = state.setdefault("attempts", {})
+    attempts[current_id] = int(attempts.get(current_id, 0)) + 1
     if step_done:
         completed_ids.add(current_id)
-    state["completed_step_ids"]=[x for x in required if x in completed_ids]
-    state["attempts"]=attempts
-    state["performance"]=performance if performance == "reforco" or state.get("performance") != "reforco" else state["performance"]
-    next_pending=[x for x in required if x not in completed_ids]
-    state["last_step_id"]=next_pending[0] if next_pending else current_id
-    done=not next_pending
+    state["completed_step_ids"] = [x for x in required if x in completed_ids]
+    state["attempts"] = attempts
+    state["performance"] = performance if performance == "reforco" or state.get("performance") != "reforco" else state["performance"]
+    next_pending = [x for x in required if x not in completed_ids]
+    done = not next_pending
     if done:
+        state["last_step_id"] = current_id
         feedback += "\n\n🎉 *Aula concluída!* Você completou as cinco etapas: escuta, vocabulário, gramática, fala e leitura/escrita. Vou registrar seu progresso e suas conquistas."
+    elif step_done:
+        next_id = next_pending[0]
+        state["last_step_id"] = next_id
+        next_step = step_by_id.get(next_id, {})
+        next_instruction = str(next_step.get("instruction") or "Responda a esta atividade em inglês.")
+        feedback += (f"\n\n*Etapa {len(completed_ids) + 1}/{len(required)} — {step_labels.get(next_id, next_id)}*\n"
+                     f"{next_instruction}\n\nResponda somente a esta atividade. Depois da correção, seguimos para a próxima.")
     else:
-        next_id=next_pending[0]
-        feedback += "\n\n" + (str(result.get("next_prompt") or "")[:700] or f"Próxima etapa: *{step_labels.get(next_id,next_id)}*. Vamos continuar?")
-        feedback += f"\n\n*Etapas concluídas:* {len(completed_ids)}/{len(required)}"
-    return feedback,done,performance,state
+        state["last_step_id"] = current_id
+        feedback += f"\n\n*Etapa {len(completed_ids) + 1}/{len(required)} — {step_labels.get(current_id, current_id)}*\nTente novamente esta mesma atividade. Não vamos avançar antes de concluir."
+    feedback += f"\n\n*Etapas concluídas:* {len(completed_ids)}/{len(required)}"
+    return feedback, done, performance, state
 
 
 async def transcribe_charlie_audio(
@@ -2699,7 +2741,7 @@ async def charlie_webhook_message(
                         push_name=push_name, is_audio=is_audio,
                     )
                 except Exception as lesson_exc:
-                    register_event("lesson_evaluation_error", str(lesson_exc)[:250])
+                    register_event("lesson_evaluation_error", f"{type(lesson_exc).__name__}: {str(lesson_exc)}"[:500])
                     reply = ("Recebi sua resposta, mas o avaliador está temporariamente indisponível. "
                              "*Sua resposta e o progresso da aula foram preservados.* Não vou marcar nada como concluído sem corrigir. "
                              "Tente enviar a mesma resposta novamente em alguns instantes. 💚")
