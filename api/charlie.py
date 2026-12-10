@@ -14,8 +14,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import redis.asyncio as redis
@@ -1030,7 +1029,7 @@ METODOLOGIA OBRIGATÓRIA:
 - Crie exatamente cinco etapas obrigatórias com IDs fixos: listening, vocabulary, grammar, speaking, reading_writing.
 - Listening: orientar a ouvir a música oficial; perguntar sobre tema/ideia geral sem depender de conhecer letra. Inclua também um pequeno roteiro ORIGINAL de áudio (2 a 4 frases) que o professor possa ler em voz alta.
 - Speaking: pedir resposta por áudio em inglês; aceitar texto como alternativa acessível, mas registrar que não foi evidência de fala.
-- Reading/Writing: pequeno texto original e resposta escrita.
+- Reading/Writing: pequeno texto original e resposta escrita. O DESAFIO FINAL deve fazer parte desta quinta etapa: inclua-o também na instrução e no critério de conclusão de reading_writing. Não crie uma sexta tarefa solta.
 - Cada etapa deve ter instrução clara, uma pergunta ou tarefa verificável e critério de conclusão objetivo.
 - Dê feedback em português brasileiro e exemplos em inglês. Não entregue gabarito antes da tentativa.
 - Inclua título, explicação curta, exemplos, vocabulário, etapas e desafio final.
@@ -1063,13 +1062,21 @@ Retorne SOMENTE JSON com este formato:
         return "\n".join("• " + str(x) for x in items or [])
     vocab_text = "\n".join(f"• *{x.get('word','')}* — {x.get('meaning_pt','')}\n  Ex.: {x.get('example','')}" for x in lesson.get("vocabulary", []) if isinstance(x, dict))
     step_text = "\n\n".join(f"*{i+1}. {x.get('skill', x['id'])}*\n{x.get('instruction','')}\n*Como concluir:* {x.get('success_criteria','')}" for i,x in enumerate(lesson['steps']))
+    # O desafio final é parte da quinta etapa para não virar uma atividade solta sem controle de conclusão.
+    final_challenge = str(lesson.get("final_challenge") or "").strip()
+    if final_challenge:
+        rw = next((x for x in lesson["steps"] if x.get("id") == "reading_writing"), None)
+        if rw:
+            rw["instruction"] = str(rw.get("instruction") or "") + "\n\n*Desafio final:* " + final_challenge
+            rw["success_criteria"] = str(rw.get("success_criteria") or "") + " Inclua também a resposta ao desafio final."
+        step_text = "\n\n".join(f"*{i+1}. {x.get('skill', x['id'])}*\n{x.get('instruction','')}\n*Como concluir:* {x.get('success_criteria','')}" for i,x in enumerate(lesson['steps']))
     lesson_text = (f"🎓 *Aula {int(target['lesson_number']):02d}: {target['title']}*\n"
         f"Semana {target['week_number']} · Nível {plan.get('target_level','A1')} · {PLAN_SKILL_LABELS.get(target['skill'],target['skill'])}\n\n"
         f"🎵 *Música da aula: {song} — {artist}*\nTema: {music_theme}\n{lesson['music'].get('listening_instruction','Ouça a gravação oficial.')}\n"
         "Não reproduzimos letras protegidas; trabalharemos com vocabulário e atividades originais.\n\n"
         f"🎯 *Objetivo*\n{lesson.get('intro','')}\n\n📘 *Explicação*\n{lesson.get('explanation','')}\n\n"
         f"🧩 *Exemplos*\n{as_bullets(lesson.get('examples'))}\n\n📚 *Vocabulário*\n{vocab_text}\n\n"
-        f"🎧🗣️📖✍️ *Atividades da aula*\n{step_text}\n\n🚀 *Desafio final*\n{lesson.get('final_challenge','')}\n\n"
+        f"🎧🗣️📖✍️ *Atividades da aula*\n{step_text}\n\n"
         "Vamos fazer uma etapa por vez. Você pode responder por texto ou áudio quando eu pedir. Eu vou corrigir, explicar e acompanhar cada etapa até concluir a aula. 💚")[:12000]
     state = {"completed_step_ids": [], "attempts": {}, "last_step_id": "listening", "performance": "adequado"}
     conn = _learning_connect()
@@ -1439,7 +1446,7 @@ def get_gamification(jid: str) -> dict[str, Any]:
 
 def award_lesson_rewards(jid: str, lesson_id: int, performance: str, is_audio: bool=False) -> dict[str, Any]:
     """Concede XP uma única vez por aula e atualiza sequência/conquistas."""
-    today=datetime.now(ZoneInfo("America/Sao_Paulo")).date().isoformat()
+    today=datetime.now(timezone(timedelta(hours=-3))).date().isoformat()
     base=50 + (20 if performance=="dominio" else 0) + (10 if is_audio else 0)
     conn=_learning_connect()
     try:
@@ -1452,7 +1459,7 @@ def award_lesson_rewards(jid: str, lesson_id: int, performance: str, is_audio: b
             if row:
                 old=dict(row); last=old.get("last_activity_date"); streak=int(old.get("streak_days",0)); best=int(old.get("best_streak",0))
                 if last==today: pass
-                elif last==(datetime.now(ZoneInfo("America/Sao_Paulo")).date()-timedelta(days=1)).isoformat(): streak+=1
+                elif last==(datetime.now(timezone(timedelta(hours=-3))).date()-timedelta(days=1)).isoformat(): streak+=1
                 else: streak=1
                 completed=int(old.get("completed_lessons",0))+1
                 xp=int(old.get("xp",0))+base
@@ -2188,7 +2195,8 @@ async def charlie_start_personal_lesson(phone: str, x_charlie_panel_token: str |
             raise HTTPException(status_code=503, detail=lesson or "Não foi possível preparar a aula.")
         await send_via_baileys(jid, lesson)
         save_assistant_message(jid, lesson)
-        register_event("lesson_started", f"Aula do plano enviada para final {re.sub(r'\D','',jid)[-4:]}")
+        jid_final = re.sub(r"\D", "", jid)[-4:]
+        register_event("lesson_started", f"Aula do plano enviada para final {jid_final}")
         return {"ok": True, "sent": True, "lesson": lesson, "gamification": get_gamification(jid)}
     except HTTPException:
         raise
