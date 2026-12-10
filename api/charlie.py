@@ -50,27 +50,17 @@ CHARLIE_GROQ_AUDIO_MODELS = list(dict.fromkeys([
     x for x in [os.getenv("CHARLIE_GROQ_AUDIO_MODEL", "").strip(), "whisper-large-v3", "whisper-large-v3-turbo"] if x
 ]))
 
-CHARLIE_WELCOME_MESSAGE = """Olá! Eu sou o Charlie, seu assistente de inglês. 🇬🇧
+CHARLIE_WELCOME_MESSAGE = """Olá! Eu sou o Charlie, seu professor de inglês. 🇬🇧
 
-Estou aqui para ajudar você a aprender e praticar inglês pelo WhatsApp, no seu ritmo. Pode conversar comigo em português ou em inglês.
+Vamos descobrir a melhor forma de começar. Escolha uma opção:
 
-O que posso fazer:
-• Conversar em inglês e explicar em português.
-• Corrigir suas frases e explicar como melhorá-las.
-• Ensinar vocabulário, gramática e expressões do dia a dia.
-• Ajudar com escrita, leitura e conversação.
-• Criar exercícios e pequenas aulas personalizadas.
-• Fazer um nivelamento para estimar seu nível e adaptar os estudos.
+*1* — Começar do zero (sem prova).
+*2* — Descobrir meu nível com atividades curtas.
+*3* — Já sei meu nível (A1, A2, B1, B2, C1 ou C2).
 
-Como me chamar:
-• Envie !hellocharlie para começar uma conversa comigo.
-• Envie !hellocharlie nivelamento para iniciar o teste de nível.
-• Envie !hellocharlie seguido de uma dúvida ou assunto para praticar.
-• Nos grupos, use o mesmo comando antes da mensagem para falar diretamente comigo.
+Você também pode simplesmente conversar comigo. 😊
 
-Não precisa começar pelo nivelamento. Podemos simplesmente conversar e praticar. 😊
-
-Para começar: o que você gostaria de aprender ou praticar em inglês?"""
+Envie o número da opção que prefere."""
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "painel_charlie.html"
 
 
@@ -153,16 +143,49 @@ LEARNING_GROQ_API_KEY = CHARLIE_GROQ_API_KEY
 LEARNING_GROQ_MODEL = CHARLIE_GROQ_MODEL
 LEARNING_GROQ_API_URL = CHARLIE_GROQ_API_URL
 LEVELS = ("A1", "A2", "B1", "B2", "C1", "C2")
-QUESTIONS = [
-    {"skill":"communication", "prompt":"Let's discover your English level! 😊 First, introduce yourself in English. Tell me your name, where you are from, what you do, and one thing you enjoy. Try 2–3 sentences."},
-    {"skill":"grammar_vocabulary", "prompt":"Great! Tell me about your usual weekday. What time do you wake up, what do you do in the morning, and where do you work or study? Write 2–4 sentences."},
-    {"skill":"grammar_writing", "prompt":"Now let's talk about the past. What did you do yesterday? Mention at least two things. Try to use past-tense verbs."},
-    {"skill":"grammar_vocabulary", "prompt":"What are you planning to do next weekend? Tell me about one or two plans and why you want to do them."},
-    {"skill":"reading_comprehension", "prompt":"Read carefully: 'Anna missed the bus, so she called her friend and asked for a ride. Her friend picked her up, but heavy traffic made the journey longer. Anna arrived at work ten minutes late.' What made Anna's journey take longer after her friend picked her up? Answer in English if you can."},
-    {"skill":"communication", "prompt":"Imagine you are at a café in another country. A person is sitting nearby. Write a short conversation: greet them, ask a friendly question, and order something."},
-    {"skill":"grammar_writing", "prompt":"A friend invited you to dinner, but you cannot go. Write a short message in English explaining why and suggesting another day. Use 2–4 sentences."},
-    {"skill":"communication", "prompt":"Final challenge: Do you think learning English is important for your work or personal life? Explain your opinion and give one example. Try 3–5 sentences; use the English you know."},
-]
+ASSESSMENT_SKILLS = ("vocabulary", "reading_comprehension", "writing", "listening", "speaking")
+DIAGNOSTIC_STEPS = {
+    "vocabulary": {
+        "A1": "Em inglês, o que significa *usually* nesta frase: 'I usually have breakfast at seven'? Responda em português e, se souber, crie outra frase com essa palavra.",
+        "A2": "Explique a diferença entre *borrow* e *lend*. Dê um exemplo simples de cada um.",
+        "B1": "Explique a diferença de sentido entre *used to*, *be used to* e *get used to*. Dê um exemplo de pelo menos duas estruturas.",
+        "B2": "Explique a diferença de uso entre *although*, *despite* e *whereas*, com exemplos próprios.",
+        "C1": "Explique as diferenças de registro e sentido entre *to bring about*, *to come up with* e *to carry out*. Crie exemplos naturais.",
+        "C2": "Explique nuances de sentido e registro entre três expressões idiomáticas em inglês que poderiam ser usadas em uma conversa profissional. Dê exemplos contextualizados."
+    },
+    "reading_comprehension": {
+        "A1": "Leia: 'Tom works in a café. He starts at eight and finishes at four. He goes home by bus.' Onde Tom trabalha e como ele volta para casa? Pode responder em português.",
+        "A2": "Leia: 'Lucy wanted to walk to work, but it started raining, so she took the train instead. She arrived early because the train was quiet.' Por que Lucy pegou o trem e por que chegou cedo?",
+        "B1": "Leia: 'Although the new app was initially difficult to use, employees gradually adopted it because it reduced repetitive tasks.' Qual contraste aparece na frase e por que os funcionários passaram a usar o aplicativo?",
+        "B2": "Leia: 'The proposal was praised for its ambition; nevertheless, several reviewers questioned whether its timeline was realistic.' Qual é a ressalva dos revisores e como *nevertheless* conecta as ideias?",
+        "C1": "Leia: 'The report stops short of rejecting the policy outright, but it casts doubt on the assumption that short-term savings will translate into lasting efficiency.' Explique a posição do relatório e a nuance de *stops short of*.",
+        "C2": "Leia: 'Far from being a temporary setback, the controversy exposed a structural weakness that successive administrations had chosen to overlook.' Explique a tese central e o efeito retórico de *far from being*."
+    },
+    "writing": {
+        "A1": "Escreva duas frases simples em inglês sobre você: seu nome, cidade, trabalho ou algo de que gosta. Se precisar, pode misturar português e inglês.",
+        "A2": "Escreva 3 ou 4 frases em inglês sobre sua rotina durante a semana. Inclua horários ou frequência.",
+        "B1": "Escreva um pequeno parágrafo em inglês contando algo interessante que aconteceu com você recentemente. Use passado e explique como se sentiu.",
+        "B2": "Escreva um parágrafo em inglês apresentando vantagens e desvantagens do trabalho remoto e conclua com sua opinião.",
+        "C1": "Escreva uma resposta bem estruturada em inglês defendendo uma mudança que melhoraria sua cidade. Apresente argumento, ressalva e conclusão.",
+        "C2": "Escreva em inglês uma reflexão concisa e bem articulada sobre como a tecnologia pode ampliar oportunidades e, ao mesmo tempo, aprofundar desigualdades."
+    },
+    "listening": {
+        "A1": ("Listen to this short message. What does Anna want? Answer in Portuguese or English.", "Hello! My name is Anna. I want a cup of tea, please."),
+        "A2": ("Ouça o áudio e responda: onde Mark vai depois do trabalho e com quem?", "After work, Mark is going to the supermarket with his sister. They need to buy some food for dinner."),
+        "B1": ("Ouça o áudio e explique por que a reunião foi adiada.", "The team had planned to meet on Thursday, but the client could not review the documents in time. They moved the meeting to Monday so everyone could prepare properly."),
+        "B2": ("Ouça o áudio e identifique o principal problema e a solução proposta.", "The launch is unlikely to happen this month because two suppliers have missed their deadlines. Rather than release an incomplete product, the team suggested a limited pilot next month."),
+        "C1": ("Ouça o áudio e resuma a ressalva feita pela pessoa.", "While the figures appear encouraging at first glance, they do not account for the additional costs of maintenance, staff training, and long-term support."),
+        "C2": ("Ouça o áudio e explique a implicação que não é dita diretamente.", "The committee has not ruled out further investment; however, any expansion will depend on whether the current programme can demonstrate measurable outcomes without relying on temporary funding.")
+    },
+    "speaking": {
+        "A1": "Agora vamos praticar fala. Envie um áudio dizendo em inglês: seu nome, de onde você é e uma coisa de que gosta. Se não puder enviar áudio, escreva sua resposta.",
+        "A2": "Envie um áudio de 20 a 30 segundos em inglês contando o que você costuma fazer no fim de semana. Se preferir, pode responder por texto.",
+        "B1": "Envie um áudio em inglês contando uma experiência que ensinou algo importante a você. Tente falar por 30 a 45 segundos.",
+        "B2": "Envie um áudio em inglês defendendo uma opinião sobre estudar online ou presencialmente. Dê razões e um exemplo.",
+        "C1": "Envie um áudio em inglês analisando uma mudança recente na sua área de trabalho ou estudo. Organize sua fala e reconheça ao menos uma perspectiva alternativa.",
+        "C2": "Envie um áudio em inglês apresentando uma posição nuançada sobre um tema complexo, antecipando uma objeção e respondendo a ela."
+    }
+}
 
 def _learning_connect() -> sqlite3.Connection:
     return get_charlie_db()
@@ -200,7 +223,12 @@ def init_learning_db() -> None:
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
         );
-        """); conn.commit()
+        """)
+        # Migração aditiva para avaliações adaptativas; bancos existentes permanecem intactos.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(learning_assessments)").fetchall()}
+        if "adaptive_level" not in columns:
+            conn.execute("ALTER TABLE learning_assessments ADD COLUMN adaptive_level TEXT NOT NULL DEFAULT 'A1'")
+        conn.commit()
     finally: conn.close()
 
 def ensure_profile(jid: str, student_name: str = "") -> None:
@@ -238,8 +266,9 @@ def get_learning_context(jid: str) -> str:
         conn.close()
     plan = latest_result.get("study_plan", []) if isinstance(latest_result, dict) else []
     corrections = latest_result.get("corrections", []) if isinstance(latest_result, dict) else []
+    beginner_note = " MODO INICIANTE ABSOLUTO: explique em português, introduza inglês gradualmente e não pressuponha conhecimento prévio." if p.get("profile_status") == "beginner" or p.get("english_level") == "Pré-A1" else ""
     return ("PERFIL PEDAGÓGICO PERSISTENTE (SQLite):\n"
-      f"Nível estimado: {p['english_level']}; status: {p['profile_status']}; habilidades: {json.dumps(p['skill_levels'], ensure_ascii=False)}.\n"
+      f"Nível estimado: {p['english_level']}; status: {p['profile_status']}; habilidades: {json.dumps(p['skill_levels'], ensure_ascii=False)}.{beginner_note}\n"
       f"Pontos fortes: {json.dumps(p['strengths'], ensure_ascii=False)}. Prioridades: {json.dumps(p['focus_areas'], ensure_ascii=False)}.\n"
       f"Plano de estudo atual: {json.dumps(plan[:3], ensure_ascii=False)}. Correções recentes: {json.dumps(corrections[:3], ensure_ascii=False)}.\n"
       "Adapte exemplos e dificuldade a esse perfil. Retome o plano de estudos e revise erros recorrentes naturalmente. Não declare progresso novo sem evidências de novas atividades.")
@@ -247,15 +276,86 @@ def get_learning_context(jid: str) -> str:
 def _active(conn: sqlite3.Connection, jid: str):
     return conn.execute("SELECT * FROM learning_assessments WHERE jid=? AND status='in_progress' ORDER BY id DESC LIMIT 1", (jid,)).fetchone()
 
+def _assessment_prompt(skill: str, level: str) -> str:
+    level = level if level in LEVELS else "A1"
+    item = DIAGNOSTIC_STEPS[skill][level]
+    if skill == "listening":
+        return item[0] + "\n🎧 Vou enviar um áudio curto. Ouça e responda sem pedir a transcrição."
+    return item
+
+def _assessment_audio(skill: str, level: str) -> str | None:
+    if skill != "listening":
+        return None
+    item = DIAGNOSTIC_STEPS[skill].get(level, DIAGNOSTIC_STEPS[skill]["A1"])
+    return item[1]
+
+def _choose_next_level(answer: str, current_level: str) -> str:
+    """Ajuste inicial conservador da dificuldade; a avaliação final usa todas as evidências."""
+    words = re.findall(r"[A-Za-z']+", answer or "")
+    if not words:
+        return "A1"
+    english_markers = {"the", "is", "are", "was", "were", "have", "has", "because", "although", "however", "usually", "would", "could", "should", "which", "that", "their", "they", "I", "we", "you"}
+    marker_count = sum(1 for w in words if w.lower() in english_markers)
+    ratio = marker_count / max(1, len(words))
+    idx = LEVELS.index(current_level) if current_level in LEVELS else 0
+    if len(words) >= 35 and ratio >= 0.10:
+        idx = min(len(LEVELS)-1, idx + 2)
+    elif len(words) >= 12 and ratio >= 0.08:
+        idx = min(len(LEVELS)-1, idx + 1)
+    elif len(words) <= 4 or ratio < 0.04:
+        idx = max(0, idx - 1)
+    return LEVELS[idx]
+
 def start_diagnostic(jid: str, student_name: str = "") -> str:
     ensure_profile(jid, student_name); conn = _learning_connect()
     try:
         active = _active(conn, jid)
-        if active: return "We can continue your level check!\n\n" + QUESTIONS[min(int(active['current_question']), len(QUESTIONS)-1)]['prompt']
-        conn.execute("INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json) VALUES (?, 'initial', 'in_progress', 0, '[]')", (jid,))
+        if active:
+            idx = min(int(active["current_question"]), len(ASSESSMENT_SKILLS)-1)
+            skill = ASSESSMENT_SKILLS[idx]
+            level = str(active["adaptive_level"] or "A1")
+            return "Podemos continuar de onde paramos. 😊\n\n" + _assessment_prompt(skill, level)
+        conn.execute("INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json, adaptive_level) VALUES (?, 'adaptive', 'in_progress', 0, '[]', 'A1')", (jid,))
         conn.execute("UPDATE learning_profiles SET profile_status='assessing', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (jid,)); conn.commit()
-        return "Awesome! Let's discover your English level. 😊\nI'll ask you a few short questions. Don't worry about mistakes — they help me understand how to teach you. You can answer in English, and use Portuguese if you get stuck.\n\n" + QUESTIONS[0]['prompt']
+        return ("Vamos fazer um nivelamento leve, em pequenas atividades. 💚\n"
+                "Vamos alternar vocabulário, leitura, escrita, escuta e fala. A dificuldade pode subir ou descer conforme suas respostas.\n"
+                "Você pode responder em português quando ainda não souber dizer algo em inglês. Não é uma prova e pode parar quando quiser.\n\n"
+                + _assessment_prompt(ASSESSMENT_SKILLS[0], "A1"))
     finally: conn.close()
+
+def start_beginner_path(jid: str, student_name: str = "") -> str:
+    """Registra entrada sem prova; a trilha completa será construída na fase pedagógica seguinte."""
+    ensure_profile(jid, student_name)
+    conn = _learning_connect()
+    try:
+        conn.execute("UPDATE learning_profiles SET english_level='Pré-A1', level_confidence='medium', preferred_explanation='pt', profile_status='beginner', strengths_json='[]', focus_areas_json=?, skill_levels_json=?, updated_at=CURRENT_TIMESTAMP WHERE jid=?",
+                     (json.dumps(["Construir vocabulário e frases fundamentais"], ensure_ascii=False), json.dumps({k:"Pré-A1" for k in ASSESSMENT_SKILLS}, ensure_ascii=False), jid))
+        conn.execute("UPDATE learning_assessments SET status='cancelled' WHERE jid=? AND status='in_progress'", (jid,))
+        conn.commit()
+    finally:
+        conn.close()
+    return ("Perfeito! Vamos começar do absoluto zero, sem teste. 💚\n\n"
+            "Vou explicar em português e introduzir o inglês aos poucos. Não precisa ter vergonha nem saber nada antes de começar.\n\n"
+            "Nossa primeira meta é aprender a se apresentar.\n"
+            "*I am...* significa *Eu sou...* ou *Eu estou...*.\n"
+            "Exemplo: *I am Ana.* = Eu sou Ana.\n\n"
+            "Como você gostaria de ser chamado(a)? Pode responder em português.")
+
+def start_self_level(jid: str, student_name: str = "") -> str:
+    ensure_profile(jid, student_name)
+    conn = _learning_connect()
+    try:
+        conn.execute("UPDATE learning_assessments SET status='cancelled' WHERE jid=? AND status='in_progress'", (jid,))
+        conn.execute("INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json, adaptive_level) VALUES (?, 'self_level', 'in_progress', 0, '[]', 'A1')", (jid,))
+        conn.execute("UPDATE learning_profiles SET profile_status='choosing_level', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (jid,))
+        conn.commit()
+    finally:
+        conn.close()
+    return "Qual nível você acredita ter? Envie apenas uma opção: *A1, A2, B1, B2, C1 ou C2*. Depois faremos uma atividade curtinha para usar esse nível como ponto de partida."
+
+def is_entry_choice_request(text: str) -> bool:
+    normalized = re.sub(r"\s+", " ", str(text or "").lower()).strip()
+    return normalized in {"1", "2", "3", "começar do zero", "comecar do zero", "sou iniciante", "não sei inglês", "nao sei ingles", "descobrir meu nível", "descobrir meu nivel", "já sei meu nível", "ja sei meu nivel"}
 
 async def _evaluate_answers(answers: list[dict[str, str]]) -> dict[str, Any]:
     fallback = {
@@ -276,7 +376,7 @@ Return ONLY valid JSON with exactly these fields:
  "level_confidence":"low|medium|high",
  "strengths":["..."],
  "focus_areas":["..."],
- "skill_levels":{"grammar_vocabulary":"A1..C2|não_avaliado","writing":"A1..C2|não_avaliado","reading_comprehension":"A1..C2|não_avaliado","communication":"A1..C2|não_avaliado"},
+ "skill_levels":{"vocabulary":"A1..C2|não_avaliado","reading_comprehension":"A1..C2|não_avaliado","writing":"A1..C2|não_avaliado","listening":"A1..C2|não_avaliado","speaking":"A1..C2|não_avaliado"},
  "corrections":[{"answer_index":0,"original":"exact contiguous excerpt copied from that answer","improved":"correct and natural English","explanation_pt":"brief explanation in Brazilian Portuguese","issue_type":"grammar|vocabulary|spelling|possible_typo|naturalness|task_completion"}],
  "study_plan":[{"topic":"short topic","activity":"practical activity in Brazilian Portuguese"}],
  "summary_pt":"2-4 concise sentences in Brazilian Portuguese"
@@ -291,9 +391,9 @@ Assessment rules:
 - A correct but less natural sentence may receive a naturalness suggestion, clearly labeled as optional rather than a strict error.
 - The reading question tests the reason Anna was late, not merely the number of minutes. Distinguish partially correct from complete comprehension.
 - Be fair with short answers, Portuguese answers, and small samples. Do not overestimate. Normally use low or medium confidence for this short text-only assessment.
-- Give separate skill levels only where evidence supports them. Do not claim listening or pronunciation was assessed.
+- Give separate skill levels only where evidence supports them. Listening is assessed only when an audio listening task was included and answered. Speaking is assessed only when the answer modality is audio; a text answer must leave speaking as não_avaliado. Do not claim phonetic pronunciation scoring: this assessment only provides an initial estimate from the transcribed speech.
 - Provide 3 concrete study activities based on the actual gaps and estimated level.
-- This is an informal text-based estimate, not a certificate."""
+- This is an informal, short, mixed-modality estimate, not a certificate. The speaking transcript does not provide phonetic pronunciation scoring."""
     async with httpx.AsyncClient(timeout=45) as client:
         response = await client.post(
             LEARNING_GROQ_API_URL,
@@ -310,7 +410,7 @@ Assessment rules:
         if not isinstance(result.get(key), list): result[key] = []
     if not isinstance(result.get("skill_levels"), dict): result["skill_levels"] = {}
     clean_skills = {}
-    for key in ("grammar_vocabulary", "writing", "reading_comprehension", "communication"):
+    for key in ("vocabulary", "writing", "reading_comprehension", "listening", "speaking"):
         value = str(result["skill_levels"].get(key, "não_avaliado")).upper()
         clean_skills[key] = value if value in LEVELS else "não_avaliado"
     result["skill_levels"] = clean_skills
@@ -345,22 +445,70 @@ Assessment rules:
     result["summary_pt"] = str(result.get("summary_pt","Avaliação concluída."))[:1200]
     return result
 
-async def process_diagnostic_answer(jid: str, answer: str) -> str | None:
+async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = False) -> str | None:
     conn = _learning_connect()
     try:
-        active = _active(conn,jid)
-        if not active: return None
-        answers = json.loads(active['answers_json'] or '[]'); idx = int(active['current_question'])
-        if idx >= len(QUESTIONS): return None
-        answers.append({"question":QUESTIONS[idx]['prompt'],"answer":answer[:3000],"skill":QUESTIONS[idx]['skill']}); next_idx=idx+1
-        conn.execute("UPDATE learning_assessments SET answers_json=?, current_question=? WHERE id=?",(json.dumps(answers,ensure_ascii=False),next_idx,active['id'])); conn.commit()
-        if next_idx < len(QUESTIONS): return "Thanks! 👍\n\n" + QUESTIONS[next_idx]['prompt']
-        assessment_id = active['id']
-    finally: conn.close()
+        active = _active(conn, jid)
+        if not active:
+            return None
+        assessment_type = str(active["assessment_type"] or "initial")
+        # Fluxo de quem já conhece o próprio nível: registra a hipótese e faz uma confirmação curta.
+        if assessment_type == "self_level":
+            idx = int(active["current_question"])
+            if idx == 0:
+                declared = str(answer or "").strip().upper().replace("PRÉ-A1", "PRE-A1")
+                if declared not in LEVELS:
+                    return "Não reconheci esse nível. Envie apenas *A1, A2, B1, B2, C1 ou C2*."
+                answers = [{"declared_level": declared}]
+                conn.execute("UPDATE learning_assessments SET answers_json=?, current_question=1, adaptive_level=? WHERE id=?", (json.dumps(answers, ensure_ascii=False), declared, active["id"]))
+                conn.commit()
+                return (f"Ótimo! Vamos usar *{declared}* como ponto de partida.\n\n"
+                        "Só uma atividade rápida para confirmar se o material está adequado: "
+                        "escreva em inglês de 2 a 4 frases contando algo que você fez recentemente. "
+                        "Se preferir, envie um áudio.")
+            answers = json.loads(active["answers_json"] or "[]")
+            declared = str(answers[0].get("declared_level", active["adaptive_level"] or "A1"))
+            answers.append({"question":"Write 2–4 sentences about something you did recently.", "answer":answer[:3000], "skill":"writing", "modality":"audio" if is_audio else "text"})
+            result = {"english_level":declared, "level_confidence":"low", "strengths":[], "focus_areas":["Confirmar o nível com atividades variadas"], "skill_levels":{k:"não_avaliado" for k in ASSESSMENT_SKILLS}, "corrections":[], "study_plan":[{"topic":"Confirmação de nível", "activity":"Começar com atividades curtas e ajustar a dificuldade conforme o desempenho."}], "summary_pt":"Nível informado pelo próprio aluno; será confirmado e ajustado durante as próximas atividades."}
+            try:
+                evaluated = await _evaluate_answers([answers[-1]])
+                if evaluated.get("english_level") in LEVELS:
+                    result["english_level"] = evaluated["english_level"]
+                    result["level_confidence"] = "low"
+                result["corrections"] = evaluated.get("corrections", [])
+                result["focus_areas"] = evaluated.get("focus_areas", result["focus_areas"])
+            except Exception:
+                pass
+            conn.execute("UPDATE learning_assessments SET status='completed', answers_json=?, result_json=?, completed_at=CURRENT_TIMESTAMP WHERE id=?", (json.dumps(answers, ensure_ascii=False), json.dumps(result, ensure_ascii=False), active["id"]))
+            conn.execute("UPDATE learning_profiles SET english_level=?, level_confidence='low', profile_status='active', preferred_explanation='adaptativo', strengths_json='[]', focus_areas_json=?, skill_levels_json=?, last_assessment_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE jid=?", (result["english_level"], json.dumps(result["focus_areas"], ensure_ascii=False), json.dumps(result["skill_levels"], ensure_ascii=False), jid))
+            conn.commit()
+            return (f"Pronto! 😊 Vamos começar com *{result['english_level']}* como estimativa inicial. "
+                    "Ainda é uma hipótese, não uma certificação. Vou ajustar o nível conforme observar suas atividades.\n\n"
+                    + ("Uma primeira observação: " + str(result["corrections"][0].get("explanation_pt", "vamos observar sua escrita nas próximas aulas.")) if result.get("corrections") else "Nas próximas atividades, vou observar leitura, escrita, vocabulário, escuta e fala para confirmar seu nível."))
+
+        answers = json.loads(active["answers_json"] or "[]")
+        idx = int(active["current_question"])
+        if idx >= len(ASSESSMENT_SKILLS):
+            return None
+        skill = ASSESSMENT_SKILLS[idx]
+        level = str(active["adaptive_level"] or "A1")
+        prompt = _assessment_prompt(skill, level)
+        answers.append({"question":prompt, "answer":answer[:3000], "skill":skill, "level":level, "modality":"audio" if is_audio else "text"})
+        next_idx = idx + 1
+        next_level = _choose_next_level(answer, level)
+        conn.execute("UPDATE learning_assessments SET answers_json=?, current_question=?, adaptive_level=? WHERE id=?", (json.dumps(answers, ensure_ascii=False), next_idx, next_level, active["id"]))
+        conn.commit()
+        if next_idx < len(ASSESSMENT_SKILLS):
+            next_skill = ASSESSMENT_SKILLS[next_idx]
+            return "Obrigado! 😊\n\n" + _assessment_prompt(next_skill, next_level)
+        assessment_id = active["id"]
+    finally:
+        conn.close()
     try:
         result = await _evaluate_answers(answers)
+        if result.get("english_level") == "não_avaliado":
+            raise RuntimeError("A avaliação automática não retornou um nível válido.")
     except Exception:
-        # Não deixa um diagnóstico preso na pergunta final se o provedor falhar.
         conn = _learning_connect()
         try:
             conn.execute("UPDATE learning_assessments SET status='evaluation_error' WHERE id=?", (assessment_id,))
@@ -368,47 +516,50 @@ async def process_diagnostic_answer(jid: str, answer: str) -> str | None:
             conn.commit()
         finally:
             conn.close()
-        return ("Recebi suas respostas! Tive um problema ao concluir a avaliação automática. "
-                "Nada foi perdido; quando quiser, envie *começar nivelamento* para tentar novamente. 💚")
+        return "Recebi suas respostas, mas tive um problema ao concluir a avaliação. Nada foi perdido. Quando quiser, envie *descobrir meu nível* para tentar novamente. 💚"
+
+    # Nunca atribuir speaking a uma resposta digitada, nem listening se a etapa não foi respondida.
+    speaking_answer = next((a for a in answers if a.get("skill") == "speaking"), {})
+    if speaking_answer.get("modality") != "audio":
+        result["skill_levels"]["speaking"] = "não_avaliado"
     conn = _learning_connect()
     try:
-        conn.execute("UPDATE learning_assessments SET status='completed', result_json=?, completed_at=CURRENT_TIMESTAMP WHERE id=?",(json.dumps(result,ensure_ascii=False),assessment_id))
-        conn.execute("""UPDATE learning_profiles SET english_level=?, level_confidence=?, profile_status='active', strengths_json=?, focus_areas_json=?, skill_levels_json=?, last_assessment_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE jid=?""",(result['english_level'],result['level_confidence'],json.dumps(result['strengths'],ensure_ascii=False),json.dumps(result['focus_areas'],ensure_ascii=False),json.dumps(result['skill_levels'],ensure_ascii=False),jid))
-        for skill, level in result['skill_levels'].items():
-            level = str(level).upper(); level = level if level in LEVELS else 'não_avaliado'
+        conn.execute("UPDATE learning_assessments SET status='completed', result_json=?, completed_at=CURRENT_TIMESTAMP WHERE id=?", (json.dumps(result, ensure_ascii=False), assessment_id))
+        conn.execute("UPDATE learning_profiles SET english_level=?, level_confidence=?, profile_status='active', strengths_json=?, focus_areas_json=?, skill_levels_json=?, last_assessment_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE jid=?", (result['english_level'], result['level_confidence'], json.dumps(result['strengths'], ensure_ascii=False), json.dumps(result['focus_areas'], ensure_ascii=False), json.dumps(result['skill_levels'], ensure_ascii=False), jid))
+        for skill_name, skill_level in result['skill_levels'].items():
+            safe_level = str(skill_level).upper()
+            safe_level = safe_level if safe_level in LEVELS else 'não_avaliado'
             conn.execute("""INSERT INTO learning_skill_progress(jid,skill,estimated_level,confidence,evidence_count) VALUES(?,?,?,?,1)
-              ON CONFLICT(jid,skill) DO UPDATE SET estimated_level=excluded.estimated_level, confidence=excluded.confidence, evidence_count=learning_skill_progress.evidence_count+1, updated_at=CURRENT_TIMESTAMP""",(jid,str(skill)[:80],level,result['level_confidence']))
+              ON CONFLICT(jid,skill) DO UPDATE SET estimated_level=excluded.estimated_level, confidence=excluded.confidence, evidence_count=learning_skill_progress.evidence_count+1, updated_at=CURRENT_TIMESTAMP""", (jid, skill_name, safe_level, result['level_confidence']))
         conn.commit()
-    finally: conn.close()
-    strengths=result['strengths'][:4]; focus=result['focus_areas'][:4]
-    lines = ["Diagnostic complete! 🎉", "", result['summary_pt'], "",
-             f"📊 Nível geral estimado: *{result['english_level']}* (confiança: {result['level_confidence']}).",
-             "*Nível por habilidade:*", 
-             f"• Gramática e vocabulário: {result['skill_levels'].get('grammar_vocabulary','não_avaliado')}",
-             f"• Escrita: {result['skill_levels'].get('writing','não_avaliado')}",
-             f"• Leitura: {result['skill_levels'].get('reading_comprehension','não_avaliado')}",
-             f"• Comunicação por texto: {result['skill_levels'].get('communication','não_avaliado')}", "",
-             "*Pontos fortes:* " + (', '.join(strengths) if strengths else 'vamos observar melhor nas próximas práticas.'),
-             "*Prioridades:* " + (', '.join(focus) if focus else 'prática geral e consolidação.')]
-    if result.get('corrections'):
-        lines.extend(["", f"*Correções das suas respostas ({len(result['corrections'])} pontos):"])
-        for item in result['corrections']:
-            original = str(item.get('original','')).strip()
-            improved = str(item.get('improved','')).strip()
-            explanation = str(item.get('explanation_pt','')).strip()
-            issue_type = str(item.get('issue_type','')).strip()
-            label = "Possível erro de digitação" if issue_type == "possible_typo" else ("Sugestão mais natural" if issue_type == "naturalness" else "Correção")
+    finally:
+        conn.close()
+    lines = ["Nivelamento concluído! 🎉", "", result.get("summary_pt", "Concluímos uma primeira estimativa do seu inglês."), "", f"📊 Nível geral estimado: *{result['english_level']}* (confiança: {result['level_confidence']}).", "*Seu perfil por habilidade:*"]
+    labels = {"vocabulary":"Vocabulário", "reading_comprehension":"Leitura", "writing":"Escrita", "listening":"Escuta", "speaking":"Fala"}
+    for key in ASSESSMENT_SKILLS:
+        lines.append(f"• {labels[key]}: {result['skill_levels'].get(key, 'não_avaliado')}")
+    if result.get("strengths"):
+        lines.extend(["", "*Pontos fortes:* " + ", ".join(result["strengths"][:4])])
+    if result.get("focus_areas"):
+        lines.extend(["*Prioridades:* " + ", ".join(result["focus_areas"][:4])])
+    if result.get("corrections"):
+        lines.append("")
+        lines.append("*Algumas correções importantes:*")
+        for item in result["corrections"][:5]:
+            original = str(item.get("original", "")).strip()
+            improved = str(item.get("improved", "")).strip()
+            explanation = str(item.get("explanation_pt", "")).strip()
             if original and improved:
-                lines.append(f"• {label}: _{original}_ → *{improved}*" + (f". {explanation}" if explanation else ""))
-    else:
-        lines.extend(["", "Não encontrei erros claros nas respostas avaliadas. Vamos confirmar isso nas próximas atividades."])
-    if result.get('study_plan'):
-        lines.extend(["", "*Seu começo de plano de estudos:"])
-        for item in result['study_plan'][:3]:
-            topic = str(item.get('topic','Prática')).strip()
-            activity = str(item.get('activity','')).strip()
-            if activity: lines.append(f"• *{topic}:* {activity}")
-    lines.extend(["", f"Avaliei as {len(answers)} respostas deste nivelamento. Esta é uma estimativa por texto, não uma certificação; pronúncia e compreensão oral ainda não foram avaliadas.", "Na próxima conversa, vamos começar pelas prioridades do seu plano. 💚"])
+                lines.append(f"• _{original}_ → *{improved}*" + (f" — {explanation}" if explanation else ""))
+    if result.get("study_plan"):
+        lines.extend(["", "*Sugestões para começar:"])
+        for item in result["study_plan"][:3]:
+            if isinstance(item, dict):
+                topic = str(item.get("topic", "Prática"))[:100]
+                activity = str(item.get("activity", ""))[:220]
+                if activity:
+                    lines.append(f"• *{topic}:* {activity}")
+    lines.extend(["", "Esta é uma estimativa inicial. A fala foi avaliada apenas se você respondeu à etapa final por áudio; a pronúncia ainda não recebe uma nota fonética. Vamos continuar ajustando seu perfil durante as aulas. 💚"])
     return "\n".join(lines)
 
 def cancel_diagnostic(jid: str) -> bool:
@@ -420,7 +571,7 @@ def cancel_diagnostic(jid: str) -> bool:
 
 def is_start_diagnostic_request(text: str) -> bool:
     normalized=re.sub(r"\s+"," ",text.lower()).strip()
-    return any(x in normalized for x in ("começar nivelamento","comecar nivelamento","teste de nível","teste de nivel","descobrir meu nível","descobrir meu nivel","avaliar meu inglês","avaliar meu ingles","quero fazer o teste","start level test","check my level","english level test"))
+    return any(x in normalized for x in ("começar nivelamento","comecar nivelamento","teste de nível","teste de nivel","descobrir meu nível","descobrir meu nivel","avaliar meu inglês","avaliar meu ingles","quero fazer o teste","start level test","check my level","english level test","opção 2","opcao 2"))
 
 def is_cancel_diagnostic_request(text: str) -> bool:
     return text.lower().strip() in {"cancelar nivelamento","parar teste","cancel test","stop test"}
@@ -513,6 +664,35 @@ def get_active_group(group_jid: str) -> dict[str, Any] | None:
     finally:
         conn.close()
 
+
+def is_beginner_profile(jid: str) -> bool:
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT profile_status FROM learning_profiles WHERE jid=?", (jid,)).fetchone()
+        return bool(row and row[0] == "beginner")
+    finally:
+        conn.close()
+
+def has_pending_entry_choice(jid: str) -> bool:
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT profile_status FROM learning_profiles WHERE jid=?", (jid,)).fetchone()
+        return bool(row and row[0] == "choosing_entry")
+    finally:
+        conn.close()
+
+def get_active_assessment_audio(jid: str) -> str | None:
+    conn = _learning_connect()
+    try:
+        row = _active(conn, jid)
+        if not row or row["assessment_type"] != "adaptive":
+            return None
+        idx = int(row["current_question"])
+        if idx >= len(ASSESSMENT_SKILLS):
+            return None
+        return _assessment_audio(ASSESSMENT_SKILLS[idx], str(row["adaptive_level"] or "A1"))
+    finally:
+        conn.close()
 
 def has_active_assessment(jid: str) -> bool:
     conn = _learning_connect()
@@ -1241,6 +1421,8 @@ async def charlie_webhook_message(
     text = raw_text[len(used_trigger):].strip(" :,-\\n\\t") if used_trigger else raw_text
 
     active_assessment = has_active_assessment(student_jid)
+    pending_entry_choice = has_pending_entry_choice(student_jid)
+    beginner_mode = is_beginner_profile(student_jid)
     active_lesson = (not is_group) and has_active_lesson(student_jid)
     help_request = is_explicit_help_request(text)
     addressed = (
@@ -1249,6 +1431,8 @@ async def charlie_webhook_message(
         or is_cancel_diagnostic_request(text)
         or help_request
         or active_assessment
+        or pending_entry_choice
+        or beginner_mode
         or active_lesson
         or (is_audio and not is_group)
     )
@@ -1264,6 +1448,11 @@ async def charlie_webhook_message(
 
     try:
         if hello_called and not text:
+            conn = _learning_connect()
+            try:
+                conn.execute("UPDATE learning_profiles SET profile_status='choosing_entry', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (student_jid,)); conn.commit()
+            finally:
+                conn.close()
             reply = CHARLIE_WELCOME_MESSAGE
         elif hello_called and text.lower().strip() in {
             "nivelamento", "nivelar", "teste", "teste de nível", "teste de nivel"
@@ -1278,8 +1467,29 @@ async def charlie_webhook_message(
         elif help_request:
             # Dúvidas espontâneas são respondidas sem consumir o exercício pendente.
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
+        elif pending_entry_choice:
+            choice = text.strip().lower()
+            conn = _learning_connect()
+            try:
+                conn.execute("UPDATE learning_profiles SET profile_status='new', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (student_jid,))
+                conn.commit()
+            finally:
+                conn.close()
+            if choice in {"1", "começar do zero", "comecar do zero", "sou iniciante", "não sei inglês", "nao sei ingles"}:
+                reply = start_beginner_path(student_jid, push_name)
+            elif choice in {"2", "descobrir meu nível", "descobrir meu nivel"}:
+                reply = start_diagnostic(student_jid, push_name)
+            elif choice in {"3", "já sei meu nível", "ja sei meu nivel"}:
+                reply = start_self_level(student_jid, push_name)
+            else:
+                conn = _learning_connect()
+                try:
+                    conn.execute("UPDATE learning_profiles SET profile_status='choosing_entry' WHERE jid=?", (student_jid,)); conn.commit()
+                finally:
+                    conn.close()
+                reply = "Não entendi a opção. Envie *1* para começar do zero, *2* para descobrir seu nível ou *3* se já souber seu nível."
         elif active_assessment:
-            diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000])
+            diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000], is_audio=is_audio)
             reply = diagnostic_reply if diagnostic_reply is not None else await generate_reply(
                 jid=student_jid, user_text=text[:6000], push_name=push_name
             )
@@ -1303,9 +1513,14 @@ async def charlie_webhook_message(
 
         outgoing_text = reply if not is_group else f"{push_name + ', ' if push_name else ''}{reply}"
         speech_audio = None
-        if is_audio and not is_group and CHARLIE_TTS_ON_AUDIO:
+        if not is_group:
             try:
-                speech_audio = await generate_charlie_speech(reply)
+                listening_text = get_active_assessment_audio(student_jid) if has_active_assessment(student_jid) else None
+                if listening_text:
+                    # O áudio de listening é parte do teste e não depende da opção de TTS das respostas.
+                    speech_audio = await generate_charlie_speech(listening_text)
+                elif is_audio and CHARLIE_TTS_ON_AUDIO:
+                    speech_audio = await generate_charlie_speech(reply)
             except Exception as tts_exc:
                 # A falha de voz nunca deve impedir o envio da correção em texto.
                 print(f"⚠️ [Charlie] TTS indisponível; enviando somente texto: {tts_exc}")
