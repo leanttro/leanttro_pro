@@ -266,13 +266,153 @@ def init_learning_db() -> None:
           updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS learning_plans (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, jid TEXT NOT NULL, title TEXT NOT NULL,
+          target_level TEXT NOT NULL DEFAULT 'A1', source TEXT NOT NULL DEFAULT 'assessment',
+          status TEXT NOT NULL DEFAULT 'active', duration_weeks INTEGER NOT NULL DEFAULT 4,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_learning_plans_jid ON learning_plans(jid, id DESC);
+        CREATE TABLE IF NOT EXISTS learning_plan_weeks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL, week_number INTEGER NOT NULL,
+          title TEXT NOT NULL, objective TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(plan_id, week_number), FOREIGN KEY(plan_id) REFERENCES learning_plans(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS learning_plan_lessons (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL, week_id INTEGER NOT NULL,
+          jid TEXT NOT NULL, week_number INTEGER NOT NULL, sequence_number INTEGER NOT NULL,
+          title TEXT NOT NULL, skill TEXT NOT NULL, objective TEXT NOT NULL, content TEXT NOT NULL,
+          exercise TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', outcome_json TEXT,
+          started_at TEXT, completed_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(plan_id) REFERENCES learning_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY(week_id) REFERENCES learning_plan_weeks(id) ON DELETE CASCADE,
+          FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_plan_lessons_jid ON learning_plan_lessons(jid, status, week_number, sequence_number);
         """)
         # Migração aditiva para avaliações adaptativas; bancos existentes permanecem intactos.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(learning_assessments)").fetchall()}
         if "adaptive_level" not in columns:
             conn.execute("ALTER TABLE learning_assessments ADD COLUMN adaptive_level TEXT NOT NULL DEFAULT 'A1'")
+        lesson_columns = {row[1] for row in conn.execute("PRAGMA table_info(learning_lessons)").fetchall()}
+        if "plan_lesson_id" not in lesson_columns:
+            conn.execute("ALTER TABLE learning_lessons ADD COLUMN plan_lesson_id INTEGER")
+        if "completed_at" not in lesson_columns:
+            conn.execute("ALTER TABLE learning_lessons ADD COLUMN completed_at TEXT")
         conn.commit()
     finally: conn.close()
+
+PLAN_SKILL_LABELS = {
+    "vocabulary": "Vocabulário", "reading_comprehension": "Leitura", "writing": "Escrita",
+    "listening": "Listening", "speaking": "Speaking", "grammar": "Gramática"
+}
+
+def ensure_learning_plan(jid: str, result: dict[str, Any] | None = None, source: str = "assessment", replace_active: bool = False) -> int:
+    """Cria um plano estruturado de quatro semanas sem substituir planos anteriores."""
+    init_learning_db()
+    profile = get_profile(jid) or {}
+    result = result or {}
+    level = str(result.get("english_level") or profile.get("english_level") or "A1")
+    if level not in LEVELS and level != "Pré-A1": level = "A1"
+    focus = result.get("focus_areas") or profile.get("focus_areas") or ["Consolidar vocabulário e estruturas fundamentais"]
+    strengths = result.get("strengths") or profile.get("strengths") or []
+    skills = result.get("skill_levels") or profile.get("skill_levels") or {}
+    priorities = [str(x)[:160] for x in focus[:3]]
+    skill_order = ["grammar", "vocabulary", "reading_comprehension", "listening", "writing", "speaking"]
+    # Prioridades detectadas aparecem primeiro; todas as habilidades são revisitadas ao longo do mês.
+    conn = _learning_connect()
+    try:
+        current = conn.execute("SELECT id FROM learning_plans WHERE jid=? AND status='active' ORDER BY id DESC LIMIT 1", (jid,)).fetchone()
+        if current and not replace_active:
+            return int(current[0])
+        if current and replace_active:
+            conn.execute("UPDATE learning_plans SET status='superseded',updated_at=CURRENT_TIMESTAMP WHERE id=?", (current[0],))
+        cur = conn.execute("INSERT INTO learning_plans(jid,title,target_level,source,status,duration_weeks) VALUES(?,?,?,?, 'active',4)",
+                           (jid, f"Plano individual — {level}", level, source))
+        plan_id = int(cur.lastrowid)
+        templates = [
+          [("Base e precisão", "grammar", "Consolidar uma estrutura essencial", "Explicação curta, exemplos contextualizados e comparação com um erro comum.", "Complete 3 frases e crie uma frase própria."),
+           ("Palavras em contexto", "vocabulary", "Ampliar vocabulário útil", "Aprender palavras em contexto, combinações frequentes e revisão espaçada.", "Use 5 palavras novas em frases próprias."),
+           ("Compreender e reagir", "listening", "Reconhecer ideias principais", "Escutar um diálogo curto, identificar palavras-chave e responder ao sentido geral.", "Resuma o que entendeu e responda a duas perguntas.")],
+          [("Leitura guiada", "reading_comprehension", "Compreender textos adequados ao nível", "Ler um texto curto, localizar informações e inferir significado pelo contexto.", "Responda a perguntas de compreensão e explique uma expressão."),
+           ("Escrita prática", "writing", "Produzir frases conectadas", "Planejar, escrever e revisar um pequeno texto com foco na prioridade individual.", "Escreva de 4 a 8 frases sobre um tema familiar."),
+           ("Fala com propósito", "speaking", "Expressar ideias oralmente", "Praticar respostas, perguntas de continuidade, ritmo e clareza.", "Envie um áudio respondendo ao tema da aula.")],
+          [("Revisão inteligente", "vocabulary", "Recuperar conteúdos anteriores", "Revisar palavras e estruturas já estudadas usando exemplos novos.", "Resolva um desafio misto sem consultar as respostas."),
+           ("Gramática em uso", "grammar", "Aplicar estruturas em situações reais", "Usar a gramática dentro de um diálogo e não apenas em frases isoladas.", "Reescreva 3 frases e explique uma escolha."),
+           ("Leitura e escuta", "reading_comprehension", "Conectar informação escrita e oral", "Comparar um texto curto e um áudio sobre o mesmo assunto.", "Identifique semelhanças, diferenças e ideia principal.")],
+          [("Projeto de comunicação", "speaking", "Integrar habilidades em uma situação real", "Preparar uma resposta oral com vocabulário e estruturas estudadas.", "Grave uma resposta de 1 a 2 minutos ou faça por texto se necessário."),
+           ("Produção final", "writing", "Demonstrar evolução na escrita", "Produzir um texto curto com começo, desenvolvimento e conclusão adequados ao nível.", "Escreva um texto e revise usando o checklist da aula."),
+           ("Revisão e próximos passos", "listening", "Identificar domínio e próximos objetivos", "Atividade integrada de revisão e autoavaliação para ajustar o próximo ciclo.", "Complete a revisão e diga o que ficou fácil ou difícil.")]
+        ]
+        for week_no, lessons in enumerate(templates, 1):
+            week_title = ["Construir a base", "Desenvolver compreensão e expressão", "Consolidar e aplicar", "Integrar e revisar"][week_no-1]
+            week_goal = ["Criar uma rotina e reforçar fundamentos.", "Praticar compreensão e produção com apoio.", "Usar conteúdos conhecidos em novos contextos.", "Integrar habilidades e definir os próximos passos."][week_no-1]
+            wcur = conn.execute("INSERT INTO learning_plan_weeks(plan_id,week_number,title,objective) VALUES(?,?,?,?)", (plan_id, week_no, week_title, week_goal))
+            week_id = int(wcur.lastrowid)
+            for seq, item in enumerate(lessons, 1):
+                title, skill, objective, content, exercise = item
+                if seq == 1 and priorities:
+                    objective += f" Prioridade individual: {priorities[(week_no-1)%len(priorities)]}."
+                conn.execute("""INSERT INTO learning_plan_lessons(plan_id,week_id,jid,week_number,sequence_number,title,skill,objective,content,exercise)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""", (plan_id, week_id, jid, week_no, seq, title, skill, objective, content, exercise))
+        conn.commit()
+        return plan_id
+    finally:
+        conn.close()
+
+def get_learning_plan(jid: str) -> dict[str, Any] | None:
+    init_learning_db(); conn = _learning_connect()
+    try:
+        plan = conn.execute("SELECT * FROM learning_plans WHERE jid=? ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END,id DESC LIMIT 1", (jid,)).fetchone()
+        if not plan: return None
+        p = dict(plan)
+        weeks = []
+        for w in conn.execute("SELECT * FROM learning_plan_weeks WHERE plan_id=? ORDER BY week_number", (p['id'],)).fetchall():
+            week = dict(w)
+            week['lessons'] = [dict(x) for x in conn.execute("SELECT id,sequence_number,title,skill,objective,content,exercise,status,started_at,completed_at,outcome_json FROM learning_plan_lessons WHERE week_id=? ORDER BY sequence_number", (w['id'],)).fetchall()]
+            weeks.append(week)
+        p['weeks'] = weeks
+        p['lesson_total'] = sum(len(w['lessons']) for w in weeks)
+        p['lesson_completed'] = sum(1 for w in weeks for x in w['lessons'] if x['status']=='completed')
+        p['lesson_pending'] = sum(1 for w in weeks for x in w['lessons'] if x['status']=='pending')
+        p['progress_percent'] = round(100*p['lesson_completed']/p['lesson_total']) if p['lesson_total'] else 0
+        return p
+    finally: conn.close()
+
+def sync_plan_lesson_completion(lesson_id: int, performance: str = "adequado") -> None:
+    """Registra conclusão e adapta o restante do plano à evidência da resposta."""
+    performance = performance if performance in {"reforco", "adequado", "dominio"} else "adequado"
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT plan_lesson_id FROM learning_lessons WHERE id=?", (lesson_id,)).fetchone()
+        if row and row['plan_lesson_id']:
+            planned = conn.execute("SELECT id,plan_id,week_id,jid,skill,title,week_number FROM learning_plan_lessons WHERE id=?", (row['plan_lesson_id'],)).fetchone()
+            conn.execute("UPDATE learning_plan_lessons SET status='completed',completed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,outcome_json=? WHERE id=?", (json.dumps({"completion":"confirmed_in_conversation","performance":performance}, ensure_ascii=False), row['plan_lesson_id']))
+            conn.execute("UPDATE learning_plan_weeks SET status=CASE WHEN NOT EXISTS(SELECT 1 FROM learning_plan_lessons l WHERE l.week_id=learning_plan_weeks.id AND l.status<>'completed') THEN 'completed' WHEN EXISTS(SELECT 1 FROM learning_plan_lessons l WHERE l.week_id=learning_plan_weeks.id AND l.status='in_progress') THEN 'in_progress' ELSE 'pending' END,updated_at=CURRENT_TIMESTAMP WHERE id=(SELECT week_id FROM learning_plan_lessons WHERE id=?)", (row['plan_lesson_id'],))
+            if planned:
+                conn.execute("""INSERT INTO learning_skill_progress(jid,skill,estimated_level,confidence,evidence_count) VALUES(?,?,NULL,'medium',1)
+                  ON CONFLICT(jid,skill) DO UPDATE SET evidence_count=learning_skill_progress.evidence_count+1,updated_at=CURRENT_TIMESTAMP""", (planned['jid'], planned['skill']))
+                conn.execute("UPDATE learning_profiles SET updated_at=CURRENT_TIMESTAMP WHERE jid=?", (planned['jid'],))
+                if performance == "reforco":
+                    next_seq = conn.execute("SELECT COALESCE(MAX(sequence_number),0)+1 FROM learning_plan_lessons WHERE week_id=?", (planned['week_id'],)).fetchone()[0]
+                    label = PLAN_SKILL_LABELS.get(planned['skill'], planned['skill'])
+                    conn.execute("""INSERT INTO learning_plan_lessons(plan_id,week_id,jid,week_number,sequence_number,title,skill,objective,content,exercise)
+                      VALUES(?,?,?,?,?,?,?,?,?,?)""", (planned['plan_id'],planned['week_id'],planned['jid'],planned['week_number'],next_seq,
+                      f"Reforço: {label}",planned['skill'],f"Reforçar {label.lower()} antes de avançar, com apoio gradual.",
+                      "Retomar o mesmo objetivo com exemplos mais simples, pistas graduais e uma nova situação contextualizada.",
+                      "Resolva uma nova atividade curta sem consultar a resposta anterior."))
+                    conn.execute("UPDATE learning_plan_weeks SET status='in_progress',updated_at=CURRENT_TIMESTAMP WHERE id=?", (planned['week_id'],))
+                elif performance == "dominio":
+                    next_lesson = conn.execute("SELECT id FROM learning_plan_lessons WHERE plan_id=? AND skill=? AND status='pending' ORDER BY week_number,sequence_number LIMIT 1", (planned['plan_id'],planned['skill'])).fetchone()
+                    if next_lesson:
+                        conn.execute("UPDATE learning_plan_lessons SET objective=objective || ' Aumentar o desafio: aplicar com mais autonomia e em um contexto menos previsível.',content=content || ' Eleve gradualmente a complexidade porque o aluno demonstrou domínio na atividade anterior.',exercise=exercise || ' Inclua uma variação que exija aplicação independente.',updated_at=CURRENT_TIMESTAMP WHERE id=?", (next_lesson['id'],))
+                conn.execute("UPDATE learning_plans SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=? AND NOT EXISTS(SELECT 1 FROM learning_plan_lessons WHERE plan_id=? AND status<>'completed')", (planned['plan_id'],planned['plan_id']))
+            conn.commit()
+    finally: conn.close()
+
 
 def ensure_profile(jid: str, student_name: str = "") -> None:
     init_learning_db(); conn = _learning_connect()
@@ -308,13 +448,21 @@ def get_learning_context(jid: str) -> str:
     finally:
         conn.close()
     plan = latest_result.get("study_plan", []) if isinstance(latest_result, dict) else []
+    current_plan = get_learning_plan(jid)
+    plan_context = []
+    if current_plan:
+        for week in current_plan.get("weeks", []):
+            for lesson in week.get("lessons", []):
+                if lesson.get("status") in {"pending", "in_progress"}:
+                    plan_context.append({"week":week["week_number"],"title":lesson["title"],"skill":lesson["skill"],"objective":lesson["objective"],"status":lesson["status"]})
+            if len(plan_context) >= 4: break
     corrections = latest_result.get("corrections", []) if isinstance(latest_result, dict) else []
     beginner_note = " MODO INICIANTE ABSOLUTO: explique em português, introduza inglês gradualmente e não pressuponha conhecimento prévio." if p.get("profile_status") == "beginner" or p.get("english_level") == "Pré-A1" else ""
     return ("PERFIL PEDAGÓGICO PERSISTENTE (SQLite):\n"
       f"Nível estimado: {p['english_level']}; status: {p['profile_status']}; habilidades: {json.dumps(p['skill_levels'], ensure_ascii=False)}.{beginner_note}\n"
       f"Pontos fortes: {json.dumps(p['strengths'], ensure_ascii=False)}. Prioridades: {json.dumps(p['focus_areas'], ensure_ascii=False)}.\n"
-      f"Plano de estudo atual: {json.dumps(plan[:3], ensure_ascii=False)}. Correções recentes: {json.dumps(corrections[:3], ensure_ascii=False)}.\n"
-      "Adapte exemplos e dificuldade a esse perfil. Retome o plano de estudos e revise erros recorrentes naturalmente. Não declare progresso novo sem evidências de novas atividades.")
+      f"Plano estruturado atual: {json.dumps(plan_context or plan[:3], ensure_ascii=False)}. Correções recentes: {json.dumps(corrections[:3], ensure_ascii=False)}.\n"
+      "Siga a próxima aula pendente do plano quando estiver em uma aula planejada. Reforce habilidades com evidências de dificuldade, aumente gradualmente o desafio quando houver domínio e não declare progresso sem evidências de atividades concluídas.")
 
 def _active(conn: sqlite3.Connection, jid: str):
     return conn.execute("SELECT * FROM learning_assessments WHERE jid=? AND status='in_progress' ORDER BY id DESC LIMIT 1", (jid,)).fetchone()
@@ -429,6 +577,7 @@ def start_beginner_path(jid: str, student_name: str = "") -> str:
     finally:
         conn.close()
     _create_beginner_unit(jid, 0)
+    ensure_learning_plan(jid, {"english_level":"Pré-A1", "focus_areas":["Construir vocabulário, compreensão e frases fundamentais"]}, source="beginner_path", replace_active=True)
     return _beginner_unit_message(0, student_name)
 
 
@@ -636,6 +785,7 @@ async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = Fals
             conn.execute("UPDATE learning_assessments SET status='completed', answers_json=?, result_json=?, completed_at=CURRENT_TIMESTAMP WHERE id=?", (json.dumps(answers, ensure_ascii=False), json.dumps(result, ensure_ascii=False), active["id"]))
             conn.execute("UPDATE learning_profiles SET english_level=?, level_confidence='low', profile_status='active', preferred_explanation='adaptativo', strengths_json='[]', focus_areas_json=?, skill_levels_json=?, last_assessment_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE jid=?", (result["english_level"], json.dumps(result["focus_areas"], ensure_ascii=False), json.dumps(result["skill_levels"], ensure_ascii=False), jid))
             conn.commit()
+            ensure_learning_plan(jid, result, source="self_level", replace_active=True)
             return (f"Pronto! 😊 Vamos começar com *{result['english_level']}* como estimativa inicial. "
                     "Ainda é uma hipótese, não uma certificação. Vou ajustar o nível conforme observar suas atividades.\n\n"
                     + ("Uma primeira observação: " + str(result["corrections"][0].get("explanation_pt", "vamos observar sua escrita nas próximas aulas.")) if result.get("corrections") else "Nas próximas atividades, vou observar leitura, escrita, vocabulário, escuta e fala para confirmar seu nível."))
@@ -688,6 +838,7 @@ async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = Fals
         conn.commit()
     finally:
         conn.close()
+    ensure_learning_plan(jid, result, source="assessment", replace_active=True)
     lines = ["Nivelamento concluído! 🎉", "", result.get("summary_pt", "Concluímos uma primeira estimativa do seu inglês."), "", f"📊 Nível geral estimado: *{result['english_level']}* (confiança: {result['level_confidence']}).", "*Seu perfil por habilidade:*"]
     labels = {"vocabulary":"Vocabulário", "reading_comprehension":"Leitura", "writing":"Escrita", "listening":"Escuta", "speaking":"Fala"}
     for key in ASSESSMENT_SKILLS:
@@ -890,7 +1041,7 @@ def finish_active_lesson(lesson_id: int) -> None:
     conn = _learning_connect()
     try:
         conn.execute(
-            "UPDATE learning_lessons SET status='completed' WHERE id=?",
+            "UPDATE learning_lessons SET status='completed', completed_at=CURRENT_TIMESTAMP WHERE id=?",
             (lesson_id,),
         )
         conn.commit()
@@ -1139,7 +1290,7 @@ async def generate_reply(
 
 async def generate_lesson_reply(
     jid: str, user_text: str, lesson: dict[str, Any], push_name: str = ""
-) -> tuple[str, bool]:
+) -> tuple[str, bool, str]:
     """Continua a microaula ativa usando o exercício original como referência."""
     if not CHARLIE_GROQ_API_KEY:
         raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada.")
@@ -1157,7 +1308,11 @@ breve em português e, se o exercício ainda não foi respondido corretamente/co
 ou peça uma tentativa corrigida. Se concluiu o exercício, parabenize e proponha no máximo uma próxima
 atividade curta relacionada ao mesmo objetivo. Não diga que concluiu se a resposta não demonstrar isso.
 Quando o exercício da aula estiver realmente concluído, acrescente ao final o marcador técnico [AULA_CONCLUIDA].
-Não use esse marcador enquanto ainda estiver aguardando resposta, correção ou nova tentativa.
+Na mesma conclusão, classifique a evidência de aprendizagem com exatamente um marcador técnico:
+[DESEMPENHO: reforco] se a resposta mostrou dificuldade importante ou precisou de muita ajuda;
+[DESEMPENHO: adequado] se demonstrou compreensão suficiente para seguir;
+[DESEMPENHO: dominio] se demonstrou domínio claro e independente.
+Não mostre esses marcadores ao aluno. Não use [AULA_CONCLUIDA] nem desempenho enquanto aguarda resposta ou correção.
 
 AULA ATIVA (fonte de verdade):
 """ + str(lesson.get("lesson_text") or "")[:12000]
@@ -1179,8 +1334,11 @@ AULA ATIVA (fonte de verdade):
     # Só encerra quando a IA identifica explicitamente que o exercício foi concluído.
     # A resposta visível continua natural; a conclusão é conservadora por padrão.
     completed = bool(re.search(r"\[AULA_CONCLUIDA\]", reply, re.IGNORECASE))
-    reply = re.sub(r"\s*\[AULA_CONCLUIDA\]\s*", "", reply, flags=re.IGNORECASE).strip()
-    return reply, completed
+    performance_match = re.search(r"\[DESEMPENHO:\s*(reforco|adequado|dominio)\]", reply, re.IGNORECASE)
+    performance = performance_match.group(1).lower() if performance_match else "adequado"
+    reply = re.sub(r"\s*\[AULA_CONCLUIDA\]\s*", "", reply, flags=re.IGNORECASE)
+    reply = re.sub(r"\s*\[DESEMPENHO:\s*(?:reforco|adequado|dominio)\]\s*", "", reply, flags=re.IGNORECASE).strip()
+    return reply, completed, performance
 
 
 async def transcribe_charlie_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
@@ -1367,11 +1525,21 @@ async def charlie_get_settings() -> dict[str, Any]:
 
 
 @router.get("/charlie/api/learning")
-async def charlie_learning_dashboard() -> dict[str, Any]:
+async def charlie_learning_dashboard(x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
     """Dados pedagógicos para o painel; não expõe conteúdo integral das conversas."""
+    verify_panel_token(x_charlie_panel_token)
     init_charlie_db()
     conn = get_charlie_db()
     try:
+        existing_profiles = conn.execute("SELECT jid,profile_status,english_level FROM learning_profiles").fetchall()
+        for item in existing_profiles:
+            jid_existing = item["jid"]
+            if not get_learning_plan(jid_existing):
+                latest = conn.execute("SELECT result_json FROM learning_assessments WHERE jid=? AND status='completed' ORDER BY id DESC LIMIT 1", (jid_existing,)).fetchone()
+                try:
+                    if latest and latest[0]: ensure_learning_plan(jid_existing, json.loads(latest[0]), source="existing_assessment")
+                    elif item["profile_status"] == "beginner" or item["english_level"] == "Pré-A1": ensure_learning_plan(jid_existing, {"english_level":"Pré-A1","focus_areas":["Construir vocabulário, compreensão e frases fundamentais"]}, source="beginner_path")
+                except Exception: pass
         profiles = conn.execute("""
             SELECT p.jid, p.student_name, p.english_level, p.level_confidence,
                    p.profile_status, p.strengths_json, p.focus_areas_json,
@@ -1398,10 +1566,17 @@ async def charlie_learning_dashboard() -> dict[str, Any]:
             try: d["result"] = json.loads(d.pop("result_json") or "{}")
             except Exception: d["result"] = {}
             history.append(d)
+        active_plans = [get_learning_plan(x["jid"]) for x in profiles]
+        active_plans = [x for x in active_plans if x]
+        plan_total = sum(x["lesson_total"] for x in active_plans)
+        plan_completed = sum(x["lesson_completed"] for x in active_plans)
         return {
             "students": students,
             "assessments": history,
             "summary": {
+                "plan_lessons": plan_total,
+                "plan_completed": plan_completed,
+                "plan_progress": round(100*plan_completed/plan_total) if plan_total else 0,
                 "students": len(students),
                 "assessments": sum(1 for a in history if a["status"] == "completed"),
                 "in_progress": sum(1 for a in history if a["status"] == "in_progress"),
@@ -1414,8 +1589,9 @@ async def charlie_learning_dashboard() -> dict[str, Any]:
 
 
 @router.get("/charlie/api/student/{phone}")
-async def charlie_student_detail(phone: str) -> dict[str, Any]:
+async def charlie_student_detail(phone: str, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
     """Histórico e plano pedagógico de um aluno específico."""
+    verify_panel_token(x_charlie_panel_token)
     init_charlie_db()
     jid = resolve_student_jid(phone)
     conn = get_charlie_db()
@@ -1437,14 +1613,15 @@ async def charlie_student_detail(phone: str) -> dict[str, Any]:
             history.append(d)
         lesson_rows = conn.execute("SELECT id, topic, lesson_text, status, created_at FROM learning_lessons WHERE jid=? ORDER BY id DESC LIMIT 30", (jid,)).fetchall()
         lessons = [dict(x) for x in lesson_rows]
-        return {"profile":p,"assessments":history,"lessons":lessons}
+        return {"profile":p,"assessments":history,"lessons":lessons,"plan":get_learning_plan(jid)}
     finally:
         conn.close()
 
 
 @router.post("/charlie/api/student/{phone}/lesson")
-async def charlie_start_personal_lesson(phone: str) -> dict[str, Any]:
-    """Gera e envia uma primeira aula baseada nas prioridades do aluno."""
+async def charlie_start_personal_lesson(phone: str, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Envia a próxima aula pendente do plano individual ou retoma a aula interrompida."""
+    verify_panel_token(x_charlie_panel_token)
     jid = resolve_student_jid(phone)
     digits = re.sub(r"\D", "", jid.split("@", 1)[0])
     profile = get_profile(jid)
@@ -1452,37 +1629,86 @@ async def charlie_start_personal_lesson(phone: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Aluno sem perfil pedagógico.")
     if not CHARLIE_GROQ_API_KEY:
         raise HTTPException(status_code=503, detail="Groq não configurada.")
-    context = get_learning_context(jid)
-    prompt = (
-        "Crie a próxima microaula personalizada de inglês para este aluno. "
-        "Use o nível e as prioridades do perfil. Estruture em português brasileiro: "
-        "1) objetivo curto; 2) explicação simples; 3) três exemplos em inglês com tradução; "
-        "4) um único exercício para o aluno responder. Não repita nivelamento. "
-        "Seja adequado ao nível e mantenha a mensagem compacta para WhatsApp."
-    )
+    plan = get_learning_plan(jid)
+    if not plan or plan.get("status") == "completed":
+        ensure_learning_plan(jid, source="next_cycle", replace_active=True)
+        plan = get_learning_plan(jid)
+    conn = _learning_connect()
+    try:
+        active = conn.execute("SELECT id,title,skill,objective,content,exercise,status FROM learning_plan_lessons WHERE jid=? AND status='in_progress' ORDER BY week_number,sequence_number LIMIT 1", (jid,)).fetchone()
+        target = active or conn.execute("SELECT id,title,skill,objective,content,exercise,status FROM learning_plan_lessons WHERE jid=? AND status='pending' ORDER BY week_number,sequence_number LIMIT 1", (jid,)).fetchone()
+        if not target:
+            raise HTTPException(status_code=409, detail="O plano atual foi concluído. Gere um novo ciclo de aprendizagem.")
+        target = dict(target)
+        if target['status'] == 'pending':
+            conn.execute("UPDATE learning_plan_lessons SET status='in_progress',started_at=COALESCE(started_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE id=?", (target['id'],))
+            conn.execute("UPDATE learning_plan_weeks SET status='in_progress',updated_at=CURRENT_TIMESTAMP WHERE id=(SELECT week_id FROM learning_plan_lessons WHERE id=?)", (target['id'],))
+        existing_lesson = conn.execute("SELECT id,lesson_text FROM learning_lessons WHERE plan_lesson_id=? AND status IN ('sent','in_progress') ORDER BY id DESC LIMIT 1", (target['id'],)).fetchone()
+        resume_text = existing_lesson['lesson_text'] if existing_lesson else None
+        context = get_learning_context(jid)
+        prompt = ("Crie a aula completa correspondente ao plano individual abaixo. Não altere o objetivo, a habilidade ou o exercício principal. "
+          "Estruture em português brasileiro: objetivo, explicação, exemplos adequados ao nível, prática guiada e o exercício final indicado. "
+          "Faça apenas uma pergunta/exercício final para o aluno responder. Não transforme em nivelamento. "
+          f"\nAULA: {target['title']}\nHABILIDADE: {target['skill']}\nOBJETIVO: {target['objective']}\nCONTEÚDO: {target['content']}\nEXERCÍCIO: {target['exercise']}")
+    finally:
+        conn.close()
+    if resume_text:
+        try:
+            await send_via_baileys(jid, resume_text)
+            save_assistant_message(jid, resume_text)
+            return {"ok":True,"sent":True,"resumed":True,"lesson":resume_text,"plan_lesson_id":target['id'],"title":target['title']}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Não foi possível retomar a aula: {str(exc)[:300]}")
     try:
         async with httpx.AsyncClient(timeout=45) as client:
             response = await client.post(CHARLIE_GROQ_API_URL,
                 headers={"Authorization":f"Bearer {CHARLIE_GROQ_API_KEY}","Content-Type":"application/json"},
                 json={"model":CHARLIE_GROQ_MODEL,"messages":[
-                    {"role":"system","content":"Você é Charlie, professor particular de inglês. Gere aulas práticas, corretas e acolhedoras."},
-                    {"role":"user","content":context+"\n\n"+prompt}],
-                    "temperature":0.35,"max_tokens":900})
+                    {"role":"system","content":"Você é Charlie, professor particular de inglês. Siga fielmente o plano pedagógico."},
+                    {"role":"user","content":context+"\n\n"+prompt}],"temperature":0.35,"max_tokens":1000})
         response.raise_for_status()
         lesson = response.json()["choices"][0]["message"]["content"].strip()
-        topic = str((profile.get("focus_areas") or ["Prática personalizada"])[0])[:180]
-        conn = get_charlie_db()
+        conn = _learning_connect()
         try:
-            conn.execute("INSERT INTO learning_lessons(jid, topic, lesson_text, status) VALUES(?,?,?,'in_progress')", (jid, topic, lesson[:12000]))
+            conn.execute("INSERT INTO learning_lessons(jid,topic,lesson_text,status,plan_lesson_id) VALUES(?,?,?,'in_progress',?)",
+                         (jid, target['title'], lesson[:12000], target['id']))
             conn.commit()
-        finally:
-            conn.close()
+        finally: conn.close()
         await send_via_baileys(jid, lesson)
         save_assistant_message(jid, lesson)
-        register_event("lesson_started", f"Aula personalizada enviada para final {digits[-4:]}")
-        return {"ok":True,"sent":True,"lesson":lesson}
+        register_event("lesson_started", f"Aula do plano enviada para final {digits[-4:]}")
+        return {"ok":True,"sent":True,"lesson":lesson,"plan_lesson_id":target['id'],"title":target['title']}
+    except HTTPException: raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Não foi possível iniciar a aula: {str(exc)[:300]}")
+
+
+@router.get("/charlie/api/student/{phone}/plan")
+async def charlie_student_plan(phone: str, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    jid = resolve_student_jid(phone)
+    plan = get_learning_plan(jid)
+    if not plan: raise HTTPException(status_code=404, detail="Plano de aprendizagem ainda não criado.")
+    return {"plan": plan}
+
+
+@router.patch("/charlie/api/student/{phone}/plan/lesson/{lesson_id}")
+async def charlie_update_plan_lesson(phone: str, lesson_id: int, payload: dict[str, Any], x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    jid = resolve_student_jid(phone)
+    status = str(payload.get("status", ""))
+    if status not in {"pending", "paused", "completed"}:
+        raise HTTPException(status_code=400, detail="Status inválido.")
+    conn = _learning_connect()
+    try:
+        row = conn.execute("SELECT id,week_id FROM learning_plan_lessons WHERE id=? AND jid=?", (lesson_id,jid)).fetchone()
+        if not row: raise HTTPException(status_code=404, detail="Aula não encontrada.")
+        conn.execute("UPDATE learning_plan_lessons SET status=?,completed_at=CASE WHEN ?='completed' THEN CURRENT_TIMESTAMP ELSE NULL END,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,status,lesson_id))
+        conn.execute("UPDATE learning_plan_weeks SET status=CASE WHEN NOT EXISTS(SELECT 1 FROM learning_plan_lessons WHERE week_id=? AND status<>'completed') THEN 'completed' WHEN EXISTS(SELECT 1 FROM learning_plan_lessons WHERE week_id=? AND status='in_progress') THEN 'in_progress' ELSE 'pending' END,updated_at=CURRENT_TIMESTAMP WHERE id=?", (row['week_id'],row['week_id'],row['week_id']))
+        conn.execute("UPDATE learning_plans SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=(SELECT plan_id FROM learning_plan_lessons WHERE id=?) AND NOT EXISTS(SELECT 1 FROM learning_plan_lessons WHERE plan_id=(SELECT plan_id FROM learning_plan_lessons WHERE id=?) AND status<>'completed')", (lesson_id,lesson_id))
+        conn.commit()
+    finally: conn.close()
+    return {"ok":True,"plan":get_learning_plan(jid)}
 
 
 @router.post("/charlie/webhook/mensagem")
@@ -1681,12 +1907,13 @@ async def charlie_webhook_message(
             # o histórico genérico da conversa.
             lesson = get_active_lesson(student_jid)
             if lesson:
-                reply, lesson_completed = await generate_lesson_reply(
+                reply, lesson_completed, lesson_performance = await generate_lesson_reply(
                     jid=student_jid, user_text=text[:6000], lesson=lesson,
                     push_name=push_name,
                 )
                 if lesson_completed:
                     finish_active_lesson(int(lesson["id"]))
+                    sync_plan_lesson_completion(int(lesson["id"]), lesson_performance)
                     path_status = get_beginner_path_status(student_jid)
                     if path_status and path_status.get("path_status") == "active":
                         next_unit_message = advance_beginner_path(student_jid, push_name)
