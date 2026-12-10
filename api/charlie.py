@@ -311,10 +311,6 @@ def init_learning_db() -> None:
             conn.execute("ALTER TABLE learning_lessons ADD COLUMN plan_lesson_id INTEGER")
         if "completed_at" not in lesson_columns:
             conn.execute("ALTER TABLE learning_lessons ADD COLUMN completed_at TEXT")
-        if "exercise_block" not in lesson_columns:
-            conn.execute("ALTER TABLE learning_lessons ADD COLUMN exercise_block TEXT NOT NULL DEFAULT ''")
-        if "dialogue_json" not in lesson_columns:
-            conn.execute("ALTER TABLE learning_lessons ADD COLUMN dialogue_json TEXT NOT NULL DEFAULT '[]'")
         conn.commit()
     finally: conn.close()
 
@@ -763,8 +759,45 @@ Assessment rules:
 
 
 
+def _is_plausible_short_assessment_answer(prompt: str, answer: str) -> bool:
+    """Protege respostas curtas e semanticamente válidas contra falso off-topic do classificador."""
+    raw = str(answer or "").strip()
+    normalized = re.sub(r"[^a-záàâãéêíóôõúç0-9 ]", " ", raw.lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if not normalized or "?" in raw:
+        return False
+
+    # Mensagens sociais/comandos não devem consumir uma etapa do nivelamento.
+    unrelated = {
+        "oi", "ola", "olá", "bom dia", "boa tarde", "boa noite", "tudo bem",
+        "obrigado", "obrigada", "valeu", "tchau", "parar", "pausar", "cancelar",
+    }
+    if normalized in unrelated:
+        return False
+
+    prompt_normalized = str(prompt or "").lower()
+    # Correspondências explícitas para vocabulário elementar frequentemente respondido
+    # com uma única palavra em português. O aluno não precisa formular uma frase.
+    direct_translations = {
+        "usually": {"normalmente", "geralmente", "habitualmente", "com frequência", "com frequencia"},
+        "always": {"sempre"}, "never": {"nunca"}, "sometimes": {"às vezes", "as vezes"},
+        "often": {"frequentemente", "muitas vezes"}, "rarely": {"raramente"},
+        "breakfast": {"café da manhã", "cafe da manha"}, "lunch": {"almoço", "almoco"},
+        "dinner": {"jantar"}, "work": {"trabalho", "trabalhar"},
+        "home": {"casa"}, "because": {"porque", "pois"},
+    }
+    for target, translations in direct_translations.items():
+        if re.search(rf"\b{re.escape(target)}\b", prompt_normalized) and normalized in translations:
+            return True
+
+    # Em nivelamento, respostas telegráficas são normais (p.ex. "no café", "ontem",
+    # "de ônibus"). Só rejeitamos saudações/comandos acima; a qualidade é avaliada depois.
+    words = normalized.split()
+    return 1 <= len(words) <= 8
+
+
 async def _classify_assessment_message(prompt: str, answer: str, skill: str) -> str:
-    """Não consome dúvidas paralelas nem mensagens fora do exercício como respostas."""
+    """Não consome dúvidas paralelas; aceita respostas curtas válidas mesmo se o LLM falhar."""
     if not LEARNING_GROQ_API_KEY:
         if re.search(r"\?|\b(como|por que|porque|qual|o que|what|why|how|which)\b", answer, re.I):
             return "question"
@@ -792,12 +825,16 @@ Não exija inglês perfeito nem descarte respostas curtas quando elas cumprem a 
             )
         response.raise_for_status()
         kind = json.loads(response.json()["choices"][0]["message"]["content"]).get("kind")
-        return kind if kind in {"answer","question","off_topic"} else "off_topic"
+        if kind == "off_topic" and _is_plausible_short_assessment_answer(prompt, answer):
+            return "answer"
+        return kind if kind in {"answer","question","off_topic"} else (
+            "answer" if _is_plausible_short_assessment_answer(prompt, answer) else "off_topic"
+        )
     except Exception as exc:
         print(f"⚠️ [Charlie] Falha ao classificar resposta do nivelamento: {exc}")
         if re.search(r"\?|\b(como|por que|porque|qual|o que|what|why|how|which)\b", answer, re.I):
             return "question"
-        return "off_topic"
+        return "answer" if _is_plausible_short_assessment_answer(prompt, answer) else "off_topic"
 
 
 async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = False, push_name: str = "") -> str | None:
@@ -1091,40 +1128,6 @@ def get_active_assessment_audio(jid: str) -> str | None:
     finally:
         conn.close()
 
-def extract_final_exercise_block(lesson_text: str) -> str:
-    """Isola o exercício final para impedir que a correção use atividades anteriores."""
-    text = str(lesson_text or "")
-    # Preferir a seção explicitamente intitulada como exercício final.
-    headings = list(re.finditer(
-        r"(?im)^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*(?:\d+[).:-]?\s*)?(?:exerc[ií]cio\s+final|atividade\s+final|desafio\s+final)\b[^\n]*",
-        text,
-    ))
-    if headings:
-        start = headings[-1].start()
-        tail = text[start:]
-        next_heading = re.search(r"(?im)^\s*(?:#{1,6}\s*|\*\*\s*\d+[).:-])", tail[len(headings[-1].group(0)):])
-        if next_heading:
-            tail = tail[:len(headings[-1].group(0)) + next_heading.start()]
-        return tail.strip()[:6000]
-    # Fallback: em aulas antigas sem seção nomeada, usa o bloco final após a última
-    # ocorrência de "Sua frase própria" ou instrução de resposta final.
-    for pattern in (r"(?i)sua\s+frase\s+pr[oó]pria", r"(?i)exerc[ií]cio\s+final"):
-        matches = list(re.finditer(pattern, text))
-        if matches:
-            return text[max(0, matches[-1].start()-500):][:4000].strip()
-    return text[-3500:].strip()
-
-
-def save_lesson_dialogue(lesson_id: int, dialogue: list[dict[str, str]]) -> None:
-    conn = _learning_connect()
-    try:
-        conn.execute("UPDATE learning_lessons SET dialogue_json=? WHERE id=?",
-                     (json.dumps(dialogue[-12:], ensure_ascii=False), lesson_id))
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def has_active_assessment(jid: str) -> bool:
     conn = _learning_connect()
     try:
@@ -1152,27 +1155,13 @@ def get_active_lesson(jid: str) -> dict[str, Any] | None:
     conn = _learning_connect()
     try:
         row = conn.execute(
-            """SELECT id, topic, lesson_text, status, exercise_block, dialogue_json
+            """SELECT id, topic, lesson_text, status
                FROM learning_lessons
                WHERE jid=? AND status IN ('sent','in_progress')
                ORDER BY id DESC LIMIT 1""",
             (jid,),
         ).fetchone()
-        if not row:
-            return None
-        lesson = dict(row)
-        if not lesson.get("exercise_block"):
-            lesson["exercise_block"] = extract_final_exercise_block(lesson.get("lesson_text") or "")
-            conn.execute("UPDATE learning_lessons SET exercise_block=? WHERE id=?",
-                         (lesson["exercise_block"], lesson["id"]))
-            conn.commit()
-        try:
-            lesson["dialogue"] = json.loads(lesson.get("dialogue_json") or "[]")
-            if not isinstance(lesson["dialogue"], list):
-                lesson["dialogue"] = []
-        except Exception:
-            lesson["dialogue"] = []
-        return lesson
+        return dict(row) if row else None
     finally:
         conn.close()
 
@@ -1431,50 +1420,39 @@ async def generate_reply(
 async def generate_lesson_reply(
     jid: str, user_text: str, lesson: dict[str, Any], push_name: str = ""
 ) -> tuple[str, bool, str]:
-    """Corrige somente o exercício final da aula ativa, com diálogo isolado por aula."""
+    """Continua a microaula ativa usando o exercício original como referência."""
     if not CHARLIE_GROQ_API_KEY:
         raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada.")
 
-    settings, _history = load_settings_and_history(jid)
+    settings, history = load_settings_and_history(jid)
     learning_context = get_learning_context(jid)
     system = build_system_prompt(settings, push_name, learning_context)
-    exercise = str(lesson.get("exercise_block") or "").strip()
-    if not exercise:
-        exercise = extract_final_exercise_block(str(lesson.get("lesson_text") or ""))
     system += """
 
-MODO DE CORREÇÃO DE UMA ATIVIDADE IDENTIFICADA:
-A fonte de verdade para a correção é EXCLUSIVAMENTE o bloco EXERCÍCIO ATUAL abaixo.
-A aula pode ter outras perguntas, exemplos e uma prática guiada anterior. IGNORE essas outras
-atividades para corrigir a resposta recebida agora. Nunca recupere frases, numeração ou gabaritos
-de outra seção da aula ou de mensagens antigas.
-Associe cada resposta numerada do aluno à questão de mesmo número deste bloco. Não renumere,
-não substitua as frases e não misture questões de atividades diferentes. Se o aluno enviou quatro
-respostas, avalie as quatro questões do exercício atual, não perguntas anteriores com a mesma numeração.
-Se houver ambiguidade legítima (por exemplo, artigo definido ou indefinido dependendo do contexto),
-explique a ambiguidade e aceite respostas gramaticalmente possíveis quando o contexto permitir.
-Se faltar contexto para decidir, pergunte em vez de inventar uma justificativa.
-Use o diálogo isolado desta aula apenas para entender tentativas e correções anteriores desta mesma
-atividade. Responda em português claro, mostrando a frase original e a correção correspondente.
-Se houver erros, peça para corrigir somente os itens incorretos; não marque a aula como concluída.
-Só use [AULA_CONCLUIDA] quando todas as questões do exercício atual tiverem sido respondidas e
-corrigidas adequadamente. Na conclusão, acrescente exatamente um marcador:
-[DESEMPENHO: reforco], [DESEMPENHO: adequado] ou [DESEMPENHO: dominio].
-Não mostre os marcadores técnicos ao aluno.
-""" + "\n\nEXERCÍCIO ATUAL (único exercício que deve ser corrigido):\n" + exercise[:6000]
+MODO DE CONTINUIDADE DE MICROAULA PRIVADA:
+O aluno está respondendo à aula abaixo. Não comece uma conversa genérica nem crie outro nivelamento.
+Use o texto da aula e o exercício pendente como contexto obrigatório. Primeiro interprete a resposta,
+mesmo que esteja curta ou contenha erros. Diga o que acertou, corrija apenas o necessário com explicação
+breve em português e, se o exercício ainda não foi respondido corretamente/completamente, dê uma dica
+ou peça uma tentativa corrigida. Se concluiu o exercício, parabenize e proponha no máximo uma próxima
+atividade curta relacionada ao mesmo objetivo. Não diga que concluiu se a resposta não demonstrar isso.
+Quando o exercício da aula estiver realmente concluído, acrescente ao final o marcador técnico [AULA_CONCLUIDA].
+Na mesma conclusão, classifique a evidência de aprendizagem com exatamente um marcador técnico:
+[DESEMPENHO: reforco] se a resposta mostrou dificuldade importante ou precisou de muita ajuda;
+[DESEMPENHO: adequado] se demonstrou compreensão suficiente para seguir;
+[DESEMPENHO: dominio] se demonstrou domínio claro e independente.
+Não mostre esses marcadores ao aluno. Não use [AULA_CONCLUIDA] nem desempenho enquanto aguarda resposta ou correção.
 
-    dialogue = lesson.get("dialogue") or []
-    if not isinstance(dialogue, list):
-        dialogue = []
+AULA ATIVA (fonte de verdade):
+""" + str(lesson.get("lesson_text") or "")[:12000]
     messages = [{"role": "system", "content": system}]
-    messages.extend([m for m in dialogue[-10:] if isinstance(m, dict) and m.get("role") in {"user", "assistant"}])
-    messages.append({"role": "user", "content": str(user_text)[:6000]})
+    messages.extend(history)
     async with httpx.AsyncClient(timeout=45) as client:
         response = await client.post(
             CHARLIE_GROQ_API_URL,
             headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
             json={"model": CHARLIE_GROQ_MODEL, "messages": messages,
-                  "temperature": 0.2, "max_tokens": 750},
+                  "temperature": 0.35, "max_tokens": 650},
         )
     if response.status_code >= 400:
         raise RuntimeError(f"Provedor de IA HTTP {response.status_code}: {response.text[:500]}")
@@ -1482,17 +1460,13 @@ Não mostre os marcadores técnicos ao aluno.
     if not reply:
         raise RuntimeError("O provedor de IA retornou uma resposta vazia.")
 
+    # Só encerra quando a IA identifica explicitamente que o exercício foi concluído.
+    # A resposta visível continua natural; a conclusão é conservadora por padrão.
     completed = bool(re.search(r"\[AULA_CONCLUIDA\]", reply, re.IGNORECASE))
     performance_match = re.search(r"\[DESEMPENHO:\s*(reforco|adequado|dominio)\]", reply, re.IGNORECASE)
     performance = performance_match.group(1).lower() if performance_match else "adequado"
     reply = re.sub(r"\s*\[AULA_CONCLUIDA\]\s*", "", reply, flags=re.IGNORECASE)
     reply = re.sub(r"\s*\[DESEMPENHO:\s*(?:reforco|adequado|dominio)\]\s*", "", reply, flags=re.IGNORECASE).strip()
-
-    # Persiste somente as trocas desta aula; o histórico geral do WhatsApp não entra
-    # no próximo ciclo de correção e não pode reintroduzir exercícios de outras seções.
-    dialogue.extend([{"role": "user", "content": str(user_text)[:6000]},
-                     {"role": "assistant", "content": reply[:6000]}])
-    save_lesson_dialogue(int(lesson["id"]), dialogue)
     return reply, completed, performance
 
 
@@ -1827,9 +1801,8 @@ async def charlie_start_personal_lesson(phone: str, x_charlie_panel_token: str |
         lesson = response.json()["choices"][0]["message"]["content"].strip()
         conn = _learning_connect()
         try:
-            exercise_block = extract_final_exercise_block(lesson[:12000])
-            conn.execute("INSERT INTO learning_lessons(jid,topic,lesson_text,status,plan_lesson_id,exercise_block,dialogue_json) VALUES(?,?,?,'in_progress',?,?, '[]')",
-                         (jid, target['title'], lesson[:12000], target['id'], exercise_block))
+            conn.execute("INSERT INTO learning_lessons(jid,topic,lesson_text,status,plan_lesson_id) VALUES(?,?,?,'in_progress',?)",
+                         (jid, target['title'], lesson[:12000], target['id']))
             conn.commit()
         finally: conn.close()
         await send_via_baileys(jid, lesson)
