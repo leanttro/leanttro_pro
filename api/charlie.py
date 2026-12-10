@@ -814,6 +814,29 @@ async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = Fals
         else:
             current_skill = ASSESSMENT_SKILLS[min(idx, len(ASSESSMENT_SKILLS)-1)]
             current_prompt = _assessment_prompt(current_skill, str(active["adaptive_level"] or "A1"))
+        # A primeira resposta do fluxo self_level é um código CEFR, não uma
+        # resposta discursiva. Validá-la deterministicamente ANTES do classificador
+        # de atividades evita que "B1", "A2" etc. sejam marcados como off_topic.
+        if assessment_type == "self_level" and idx == 0:
+            declared = str(answer or "").strip().upper()
+            declared = declared.replace("PRÉ-A1", "PRE-A1")
+            # Aceita o nível isolado, inclusive com pontuação final ou espaços.
+            match = re.fullmatch(r"(A1|A2|B1|B2|C1|C2)[.!]?", declared)
+            if not match:
+                return ("Não reconheci esse nível. Envie apenas *A1, A2, B1, B2, C1 ou C2*. "
+                        "Por exemplo: *B1*.")
+            declared = match.group(1)
+            answers = [{"declared_level": declared}]
+            conn.execute(
+                "UPDATE learning_assessments SET answers_json=?, current_question=1, adaptive_level=? WHERE id=?",
+                (json.dumps(answers, ensure_ascii=False), declared, active["id"])
+            )
+            conn.commit()
+            return (f"Ótimo! Vamos usar *{declared}* como ponto de partida.\n\n"
+                    "Só uma atividade rápida para confirmar se o material está adequado: "
+                    "escreva em inglês de 2 a 4 frases contando algo que você fez recentemente. "
+                    "Se preferir, envie um áudio.")
+
         message_kind = await _classify_assessment_message(current_prompt, answer, current_skill)
         if message_kind == "question":
             side_reply = await generate_reply(jid=jid, user_text=answer[:6000], push_name=push_name)
