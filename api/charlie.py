@@ -757,13 +757,70 @@ Assessment rules:
     result["summary_pt"] = str(result.get("summary_pt","Avaliação concluída."))[:1200]
     return result
 
-async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = False) -> str | None:
+
+
+async def _classify_assessment_message(prompt: str, answer: str, skill: str) -> str:
+    """Não consome dúvidas paralelas nem mensagens fora do exercício como respostas."""
+    if not LEARNING_GROQ_API_KEY:
+        if re.search(r"\?|\b(como|por que|porque|qual|o que|what|why|how|which)\b", answer, re.I):
+            return "question"
+        return "answer"
+    system = """Classifique a mensagem do aluno durante um nivelamento de inglês.
+Retorne SOMENTE JSON: {"kind":"answer|question|off_topic"}.
+"answer": responde de fato à atividade, mesmo que parcialmente, em português ou com erros.
+"question": dúvida paralela, pedido de explicação ou comentário sem responder à atividade.
+"off_topic": mensagem sem relação e que não é uma dúvida.
+Não confunda uma pergunta sobre uma palavra do enunciado com uma resposta à atividade.
+Não exija inglês perfeito nem descarte respostas curtas quando elas cumprem a tarefa."""
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                LEARNING_GROQ_API_URL,
+                headers={"Authorization": f"Bearer {LEARNING_GROQ_API_KEY}",
+                         "Content-Type": "application/json"},
+                json={"model": LEARNING_GROQ_MODEL,
+                      "messages":[{"role":"system","content":system},
+                                  {"role":"user","content":json.dumps(
+                                      {"skill":skill,"current_activity":prompt,"student_message":answer},
+                                      ensure_ascii=False)}],
+                      "temperature":0,"max_tokens":100,
+                      "response_format":{"type":"json_object"}}
+            )
+        response.raise_for_status()
+        kind = json.loads(response.json()["choices"][0]["message"]["content"]).get("kind")
+        return kind if kind in {"answer","question","off_topic"} else "off_topic"
+    except Exception as exc:
+        print(f"⚠️ [Charlie] Falha ao classificar resposta do nivelamento: {exc}")
+        if re.search(r"\?|\b(como|por que|porque|qual|o que|what|why|how|which)\b", answer, re.I):
+            return "question"
+        return "off_topic"
+
+
+async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = False, push_name: str = "") -> str | None:
     conn = _learning_connect()
     try:
         active = _active(conn, jid)
         if not active:
             return None
         assessment_type = str(active["assessment_type"] or "initial")
+        idx = int(active["current_question"])
+        if assessment_type == "self_level":
+            current_prompt = (
+                "Envie apenas o nível que você acredita ter: A1, A2, B1, B2, C1 ou C2."
+                if idx == 0 else
+                "Escreva em inglês de 2 a 4 frases contando algo que você fez recentemente."
+            )
+            current_skill = "writing"
+        else:
+            current_skill = ASSESSMENT_SKILLS[min(idx, len(ASSESSMENT_SKILLS)-1)]
+            current_prompt = _assessment_prompt(current_skill, str(active["adaptive_level"] or "A1"))
+        message_kind = await _classify_assessment_message(current_prompt, answer, current_skill)
+        if message_kind == "question":
+            side_reply = await generate_reply(jid=jid, user_text=answer[:6000], push_name=push_name)
+            return (side_reply + "\n\n💚 Voltando ao nivelamento — sua atividade continua pendente:\n" + current_prompt)
+        if message_kind == "off_topic":
+            return ("Acho que essa mensagem não respondeu à atividade atual. 😊 "
+                    "Não vou avançar para não prejudicar seu nivelamento.\n\nVamos tentar novamente:\n" + current_prompt)
         # Fluxo de quem já conhece o próprio nível: registra a hipótese e faz uma confirmação curta.
         if assessment_type == "self_level":
             idx = int(active["current_question"])
@@ -800,7 +857,6 @@ async def process_diagnostic_answer(jid: str, answer: str, is_audio: bool = Fals
                     + ("Uma primeira observação: " + str(result["corrections"][0].get("explanation_pt", "vamos observar sua escrita nas próximas aulas.")) if result.get("corrections") else "Nas próximas atividades, vou observar leitura, escrita, vocabulário, escuta e fala para confirmar seu nível."))
 
         answers = json.loads(active["answers_json"] or "[]")
-        idx = int(active["current_question"])
         if idx >= len(ASSESSMENT_SKILLS):
             return None
         skill = ASSESSMENT_SKILLS[idx]
@@ -1350,7 +1406,9 @@ AULA ATIVA (fonte de verdade):
     return reply, completed, performance
 
 
-async def transcribe_charlie_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+async def transcribe_charlie_audio(
+    audio_bytes: bytes, mime_type: str = "audio/ogg", language: str | None = None
+) -> str:
     """Transcreve áudio enviado ao Charlie usando a mesma família Whisper/Groq do Prospector."""
     if not CHARLIE_GROQ_API_KEY:
         raise RuntimeError("CHARLIE_GROQ_API_KEY não está configurada para transcrição.")
@@ -1372,10 +1430,10 @@ async def transcribe_charlie_audio(audio_bytes: bytes, mime_type: str = "audio/o
                         "model": model,
                         "temperature": "0",
                         "response_format": "json",
+                        **({"language": language} if language in {"en", "pt"} else {}),
                         "prompt": (
-                            "Transcreva fielmente a fala. O aluno está praticando inglês; "
-                            "preserve palavras e frases em inglês exatamente como faladas, "
-                            "mesmo que contenham erros gramaticais. Também pode haver explicações em português brasileiro."
+                            "Transcreva literalmente, sem traduzir, corrigir ou completar a fala. "
+                            "Preserve as palavras no idioma em que foram pronunciadas, inclusive erros."
                         ),
                     },
                     files={"file": (f"charlie-audio{suffix}", audio_bytes, mime)},
@@ -1929,25 +1987,19 @@ async def charlie_webhook_message(
     raw_text = str(payload.get("text") or "").strip()
     audio_base64 = str(payload.get("audioBase64") or "").strip()
     is_audio = bool(audio_base64)
-    # A referência só é confiável porque o relay Baileys confirma que o
-    # stanzaId citado pertence a uma mensagem enviada pela sessão do Charlie.
+    # A referência é confiável porque o relay Baileys confirma que o stanzaId
+    # citado pertence a uma mensagem enviada pela sessão do Charlie.
     quoted_from_charlie = payload.get("quotedFromCharlie") is True
     quoted_message_text = str(payload.get("quotedMessageText") or "").strip()[:2500]
     if not raw_text and not is_audio:
         return {"ok": True, "ignored": "not_text_or_audio"}
 
+    audio_bytes = b""
     if is_audio:
         try:
             audio_bytes = base64.b64decode(audio_base64, validate=True)
-            raw_text = await transcribe_charlie_audio(
-                audio_bytes,
-                str(payload.get("audioMime") or "audio/ogg"),
-            )
         except Exception as exc:
-            print(f"🔴 [Charlie] Não foi possível processar áudio: {exc}")
-            return {"ok": False, "error": "audio_transcription_failed", "detail": str(exc)[:250]}
-        if not raw_text:
-            return {"ok": True, "ignored": "audio_without_speech"}
+            return {"ok": False, "error": "audio_decode_failed", "detail": str(exc)[:250]}
 
     is_group = remote_jid.endswith("@g.us")
     if is_group:
@@ -1975,6 +2027,28 @@ async def charlie_webhook_message(
 
     if not student_jid:
         return {"ok": True, "ignored": "student_not_resolved"}
+
+    if is_audio:
+        try:
+            expected_language = None
+            assessment_conn = _learning_connect()
+            try:
+                active_audio_assessment = _active(assessment_conn, student_jid)
+                if active_audio_assessment and str(active_audio_assessment["assessment_type"] or "") != "self_level":
+                    skill_index = int(active_audio_assessment["current_question"])
+                    if 0 <= skill_index < len(ASSESSMENT_SKILLS) and ASSESSMENT_SKILLS[skill_index] == "speaking":
+                        expected_language = "en"
+            finally:
+                assessment_conn.close()
+            raw_text = await transcribe_charlie_audio(
+                audio_bytes, str(payload.get("audioMime") or "audio/ogg"),
+                language=expected_language,
+            )
+        except Exception as exc:
+            print(f"🔴 [Charlie] Não foi possível processar áudio: {exc}")
+            return {"ok": False, "error": "audio_transcription_failed", "detail": str(exc)[:250]}
+        if not raw_text:
+            return {"ok": True, "ignored": "audio_without_speech"}
 
     push_name = str(payload.get("pushName") or "")[:100]
     lowered = raw_text.lower().strip()
@@ -2116,7 +2190,7 @@ async def charlie_webhook_message(
             else:
                 reply = "Você ainda não iniciou a trilha. Envie *!hellocharlie* e escolha começar do zero."
         elif active_assessment:
-            diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000], is_audio=is_audio)
+            diagnostic_reply = await process_diagnostic_answer(student_jid, text[:6000], is_audio=is_audio, push_name=push_name)
             reply = diagnostic_reply if diagnostic_reply is not None else await generate_reply(
                 jid=student_jid, user_text=text[:6000], push_name=push_name
             )
