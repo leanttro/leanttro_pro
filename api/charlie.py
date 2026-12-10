@@ -1824,7 +1824,8 @@ async def charlie_start_personal_lesson(phone: str, x_charlie_panel_token: str |
     if result.get("sent"):
         await send_via_baileys(jid, result["lesson"])
         save_assistant_message(jid, result["lesson"])
-        register_event("lesson_started", f"Aula do plano enviada para final {re.sub(r'\D', '', jid.split('@', 1)[0])[-4:]}")
+        phone_suffix = re.sub(r"\D", "", jid.split("@", 1)[0])[-4:]
+        register_event("lesson_started", f"Aula do plano enviada para final {phone_suffix}")
     return result
 
 
