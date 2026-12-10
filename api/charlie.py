@@ -494,7 +494,14 @@ def _choose_next_level(answer: str, current_level: str) -> str:
     words = re.findall(r"[A-Za-z']+", answer or "")
     if not words:
         return "A1"
-    english_markers = {"the", "is", "are", "was", "were", "have", "has", "because", "although", "however", "usually", "would", "could", "should", "which", "that", "their", "they", "I", "we", "you"}
+    # As palavras são normalizadas para minúsculas logo abaixo; manter "i"
+    # (e não "I") evita ignorar o pronome mais frequente nas respostas A1.
+    english_markers = {
+        "the", "is", "are", "was", "were", "am", "have", "has", "do", "does",
+        "because", "although", "however", "usually", "would", "could", "should",
+        "which", "that", "their", "they", "i", "we", "you", "my", "me",
+        "like", "live", "work", "play", "go", "went", "and", "but", "in", "on",
+    }
     marker_count = sum(1 for w in words if w.lower() in english_markers)
     ratio = marker_count / max(1, len(words))
     idx = LEVELS.index(current_level) if current_level in LEVELS else 0
@@ -511,10 +518,18 @@ def start_diagnostic(jid: str, student_name: str = "") -> str:
     try:
         active = _active(conn, jid)
         if active:
-            idx = min(int(active["current_question"]), len(ASSESSMENT_SKILLS)-1)
-            skill = ASSESSMENT_SKILLS[idx]
+            idx = int(active["current_question"])
             level = str(active["adaptive_level"] or "A1")
-            return "Podemos continuar de onde paramos. 😊\n\n" + _assessment_prompt(skill, level)
+            if str(active["assessment_type"] or "") == "self_level":
+                pending_prompt = (
+                    "Envie apenas o nível que você acredita ter: A1, A2, B1, B2, C1 ou C2."
+                    if idx == 0 else
+                    "Escreva em inglês de 2 a 4 frases contando algo que você fez recentemente. Se preferir, envie um áudio."
+                )
+            else:
+                skill = ASSESSMENT_SKILLS[min(idx, len(ASSESSMENT_SKILLS)-1)]
+                pending_prompt = _assessment_prompt(skill, level)
+            return "Podemos continuar de onde paramos. 😊\n\n" + pending_prompt
         conn.execute("INSERT INTO learning_assessments(jid, assessment_type, status, current_question, answers_json, adaptive_level) VALUES (?, 'adaptive', 'in_progress', 0, '[]', 'A1')", (jid,))
         conn.execute("UPDATE learning_profiles SET profile_status='assessing', updated_at=CURRENT_TIMESTAMP WHERE jid=?", (jid,)); conn.commit()
         return ("Vamos fazer um nivelamento leve, em pequenas atividades. 💚\n"
@@ -796,8 +811,46 @@ def _is_plausible_short_assessment_answer(prompt: str, answer: str) -> bool:
     return 1 <= len(words) <= 8
 
 
+def _is_open_ended_assessment_response(prompt: str, answer: str) -> bool:
+    """Aceita respostas substantivas a tarefas abertas sem depender do rótulo do LLM.
+
+    O classificador estava rejeitando respostas válidas com duas ou mais frases
+    (por exemplo, uma apresentação pessoal) por ultrapassarem o limite de oito
+    palavras do fallback antigo.
+    """
+    raw = str(answer or "").strip()
+    if not raw or "?" in raw:
+        return False
+    normalized = re.sub(r"[^a-záàâãéêíóôõúç0-9 ]", " ", raw.lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    words = normalized.split()
+    if len(words) < 2 or len(words) > 100:
+        return False
+    if normalized in {
+        "oi", "ola", "olá", "bom dia", "boa tarde", "boa noite", "tudo bem",
+        "obrigado", "obrigada", "valeu", "tchau", "parar", "pausar", "cancelar",
+    }:
+        return False
+    prompt_text = str(prompt or "").lower()
+    open_task_markers = (
+        "escreva", "escreva duas", "escreva 2", "write", "conte", "contando",
+        "fale", "dizendo", "descreva", "explique", "explique", "dê um exemplo",
+        "crie", "apresente", "defenda", "resuma", "analise", "análise",
+        "sobre você", "sobre voce", "about you", "about yourself", "yourself",
+        "something you", "recently", "sua rotina", "sua opinião", "sua opiniao",
+    )
+    return any(marker in prompt_text for marker in open_task_markers)
+
+
 async def _classify_assessment_message(prompt: str, answer: str, skill: str) -> str:
     """Não consome dúvidas paralelas; aceita respostas curtas válidas mesmo se o LLM falhar."""
+    # Não delegar ao classificador a decisão sobre respostas que já cumprem
+    # claramente o formato da atividade. Isso evita falsos "off_topic" em
+    # respostas abertas, bilíngues, com frases completas ou transcritas.
+    if _is_plausible_short_assessment_answer(prompt, answer):
+        return "answer"
+    if _is_open_ended_assessment_response(prompt, answer):
+        return "answer"
     if not LEARNING_GROQ_API_KEY:
         if re.search(r"\?|\b(como|por que|porque|qual|o que|what|why|how|which)\b", answer, re.I):
             return "question"
@@ -2114,8 +2167,11 @@ async def charlie_webhook_message(
                     if assessment_type == "self_level":
                         expected_language = "en" if skill_index >= 1 else "pt"
                     elif 0 <= skill_index < len(ASSESSMENT_SKILLS):
+                        # Nas etapas de vocabulário, leitura e listening, a resposta
+                        # pode ser em português ou inglês: deixe o Whisper detectar.
+                        # Na etapa de speaking, a instrução exige fala em inglês.
                         expected_language = (
-                            "en" if ASSESSMENT_SKILLS[skill_index] == "speaking" else "pt"
+                            "en" if ASSESSMENT_SKILLS[skill_index] == "speaking" else None
                         )
             finally:
                 assessment_conn.close()
