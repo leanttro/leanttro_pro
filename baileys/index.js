@@ -192,17 +192,57 @@ async function transcreverAudio(buffer, mime, usuarioId) {
 
 // O Charlie recebe o binário do áudio para transcrever no módulo charlie.py.
 // O fluxo de transcrição do Prospector permanece separado e inalterado.
+// Identifica respostas feitas pelo recurso nativo "Responder" do WhatsApp.
+// Só tratamos como resposta ao Charlie quando o stanzaId aponta para uma
+// mensagem enviada pela própria sessão (fromMe=true) e guardada pelo Baileys.
+function getCharlieQuotedContext(msg) {
+    const content = msg?.message || {}
+    const candidates = [
+        content.extendedTextMessage?.contextInfo,
+        content.audioMessage?.contextInfo,
+        content.imageMessage?.contextInfo,
+        content.videoMessage?.contextInfo,
+        content.documentMessage?.contextInfo,
+        content.stickerMessage?.contextInfo,
+        content.buttonsResponseMessage?.contextInfo,
+        content.listResponseMessage?.contextInfo,
+        content.templateButtonReplyMessage?.contextInfo,
+    ]
+    const contextInfo = candidates.find((item) => item?.stanzaId)
+    const stanzaId = contextInfo?.stanzaId ? String(contextInfo.stanzaId) : null
+    if (!stanzaId) return { quotedMessageId: null, quotedFromCharlie: false, quotedMessageText: '' }
+
+    const original = msgStore.get(stanzaId)
+    const quotedFromCharlie = Boolean(original?.key?.fromMe)
+    const originalContent = original?.message || contextInfo?.quotedMessage || {}
+    const quotedMessageText =
+        originalContent.conversation
+        || originalContent.extendedTextMessage?.text
+        || originalContent.imageMessage?.caption
+        || originalContent.videoMessage?.caption
+        || originalContent.documentMessage?.caption
+        || ''
+
+    return {
+        quotedMessageId: stanzaId,
+        quotedFromCharlie,
+        quotedMessageText: quotedFromCharlie ? String(quotedMessageText).slice(0, 2500) : '',
+    }
+}
+
 async function encaminharAudioCharlie({ sock, msg, buffer, mime, remoteJid, pushName }) {
     if (!CHARLIE_WEBHOOK_URL || !CHARLIE_WEBHOOK_TOKEN) {
         console.error('❌ Charlie: webhook/token ausente; áudio não encaminhado.')
         return
     }
 
+    const quoted = getCharlieQuotedContext(msg)
     const payload = {
         remoteJid,
         pushName,
         fromMe: false,
         messageId: msg.key?.id || null,
+        ...quoted,
         audioBase64: buffer.toString('base64'),
         audioMime: (mime || 'audio/ogg').split(';')[0]
     }
@@ -572,6 +612,7 @@ async function _conectar() {
         const text = msg.message?.conversation
             || msg.message?.extendedTextMessage?.text
             || null
+        const quotedContext = getCharlieQuotedContext(msg)
 
         const imageMsg = msg.message?.imageMessage
         const videoMsg = msg.message?.videoMessage
@@ -774,7 +815,8 @@ async function _conectar() {
                                     pushName,
                                     text,
                                     fromMe: false,
-                                    messageId: msg.key.id || null
+                                    messageId: msg.key.id || null,
+                                    ...quotedContext
                                 }, {
                                     timeout: 20000,
                                     headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
@@ -828,7 +870,8 @@ async function _conectar() {
                                 pushName,
                                 text,
                                 fromMe: false,
-                                messageId: msg.key.id || null
+                                messageId: msg.key.id || null,
+                                ...quotedContext
                             }, {
                                 timeout: 20000,
                                 headers: { 'X-Charlie-Token': CHARLIE_WEBHOOK_TOKEN }
