@@ -291,6 +291,15 @@ def init_learning_db() -> None:
           FOREIGN KEY(week_id) REFERENCES learning_plan_weeks(id) ON DELETE CASCADE,
           FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS music_studies (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, jid TEXT NOT NULL,
+          song_title TEXT NOT NULL, artist TEXT NOT NULL DEFAULT '', excerpt TEXT NOT NULL,
+          student_level TEXT NOT NULL, activity_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'sent', plan_lesson_id INTEGER,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT,
+          FOREIGN KEY(jid) REFERENCES learning_profiles(jid) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_music_studies_jid ON music_studies(jid, id DESC);
         CREATE INDEX IF NOT EXISTS idx_plan_lessons_jid ON learning_plan_lessons(jid, status, week_number, sequence_number);
         """)
         # Migração aditiva para avaliações adaptativas; bancos existentes permanecem intactos.
@@ -1711,6 +1720,192 @@ async def charlie_update_plan_lesson(phone: str, lesson_id: int, payload: dict[s
     return {"ok":True,"plan":get_learning_plan(jid)}
 
 
+# -----------------------------------------------------------------------------
+# FASE 4 — MUSIC LEARNING + CONTROLES ADMINISTRATIVOS DO ALUNO
+# -----------------------------------------------------------------------------
+
+MUSIC_MAX_EXCERPT_CHARS = 1000
+
+async def build_music_activity(jid: str, song_title: str, artist: str, excerpt: str) -> dict[str, Any]:
+    """Cria atividades somente a partir do trecho fornecido pelo próprio aluno."""
+    if not CHARLIE_GROQ_API_KEY:
+        raise HTTPException(status_code=503, detail="CHARLIE_GROQ_API_KEY não configurada.")
+    profile = get_profile(jid) or {}
+    level = str(profile.get("english_level") or "Pré-A1")
+    if level not in (*LEVELS, "Pré-A1"):
+        level = "A1"
+    level_guidance = {
+        "Pré-A1": "instruções quase todas em português; vocabulário muito básico; frases-modelo curtas; não presumir conhecimento prévio",
+        "A1": "instruções em português; reconhecer palavras familiares; frases simples; presente básico",
+        "A2": "interpretação direta; vocabulário contextual; passado/presente/futuro simples; lacunas acessíveis",
+        "B1": "inferência contextual; collocations; phrasal verbs frequentes; conectores e tempos verbais em contexto",
+        "B2": "nuances, idioms, phrasal verbs, double meaning quando houver evidência, figuras de linguagem e estruturas complexas",
+        "C1": "registro, pragmática, ambiguidade, metáfora, escolhas lexicais e nuances discursivas",
+        "C2": "interpretação estilística sofisticada, subtexto, ironia, polissemia e efeitos retóricos sem inventar intenções do autor",
+    }
+    system = (
+        "Você é Charlie, professor de inglês. Crie uma sequência didática de Music Learning usando EXCLUSIVAMENTE o pequeno trecho fornecido pelo aluno. "
+        "Não complete a letra, não procure nem invente versos, não reproduza partes que não foram fornecidas. "
+        "Não afirme que tocou ou ouviu a música. Para listening, instrua o aluno a ouvir a música em uma fonte que ele já tenha acesso e proponha uma tarefa de reconhecimento auditivo. "
+        "Adapte rigorosamente a complexidade ao nível indicado. O material deve ser em português brasileiro, com exemplos em inglês. "
+        "Retorne JSON válido com: title, level, learning_goals (array), interpretation (string), vocabulary (array de objetos word, meaning_pt, example), "
+        "grammar (string), fill_blanks (array de objetos prompt, answer), listening (string), pronunciation (string), speaking (string), "
+        "challenge (string), answer_key (array), plan_recommendation (string). Não invente duplo sentido ou figura de linguagem quando não houver evidência; nesse caso diga que não é identificável no trecho. "
+        f"Orientação do nível {level}: {level_guidance.get(level, level_guidance['A1'])}."
+    )
+    user = {"song_title": song_title, "artist": artist, "student_level": level, "student_supplied_excerpt": excerpt}
+    async with httpx.AsyncClient(timeout=60) as client:
+        response = await client.post(CHARLIE_GROQ_API_URL,
+            headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
+            json={"model": CHARLIE_GROQ_MODEL, "messages": [{"role":"system","content":system},{"role":"user","content":json.dumps(user,ensure_ascii=False)}],
+                  "temperature":0.35,"max_tokens":2200,"response_format":{"type":"json_object"}})
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Falha ao gerar atividade musical: {response.text[:300]}")
+    try:
+        activity = json.loads(response.json()["choices"][0]["message"]["content"])
+    except Exception:
+        raise HTTPException(status_code=502, detail="Charlie não retornou uma atividade musical válida.")
+    for key in ("learning_goals", "vocabulary", "fill_blanks", "answer_key"):
+        if not isinstance(activity.get(key), list): activity[key] = []
+    activity["level"] = level
+    return activity
+
+
+def save_music_study(jid: str, song_title: str, artist: str, excerpt: str, level: str, activity: dict[str, Any]) -> int:
+    # Garante um plano ATIVO antes de abrir a transação da atividade.
+    check = _learning_connect()
+    try:
+        active_plan = check.execute("SELECT id FROM learning_plans WHERE jid=? AND status='active' ORDER BY id DESC LIMIT 1", (jid,)).fetchone()
+    finally:
+        check.close()
+    if not active_plan:
+        ensure_learning_plan(jid, {"english_level":level}, source="music_learning")
+    conn = _learning_connect()
+    try:
+        cur = conn.execute("INSERT INTO music_studies(jid,song_title,artist,excerpt,student_level,activity_json,status) VALUES(?,?,?,?,?,?, 'sent')",
+                           (jid,song_title,artist,excerpt,level,json.dumps(activity,ensure_ascii=False)))
+        study_id = int(cur.lastrowid)
+        # Integra a atividade ao plano semanal ativo, sem substituir aulas existentes.
+        plan = conn.execute("SELECT id FROM learning_plans WHERE jid=? AND status='active' ORDER BY id DESC LIMIT 1",(jid,)).fetchone()
+        if plan:
+            plan_id=int(plan[0])
+            week=conn.execute("SELECT id,week_number FROM learning_plan_weeks WHERE plan_id=? AND status!='completed' ORDER BY week_number LIMIT 1",(plan_id,)).fetchone()
+            if not week:
+                week=conn.execute("SELECT id,week_number FROM learning_plan_weeks WHERE plan_id=? ORDER BY week_number DESC LIMIT 1",(plan_id,)).fetchone()
+            if week:
+                seq=conn.execute("SELECT COALESCE(MAX(sequence_number),0)+1 FROM learning_plan_lessons WHERE plan_id=? AND week_id=?",(plan_id,week[0])).fetchone()[0]
+                cur2=conn.execute("INSERT INTO learning_plan_lessons(plan_id,week_id,jid,week_number,sequence_number,title,skill,objective,content,exercise,status) VALUES(?,?,?,?,?,?,?,?,?,?, 'pending')",
+                    (plan_id,week[0],jid,week[1],seq,f"Music Learning: {song_title}"[:180],"music_learning","Aprender inglês com música no nível individual",json.dumps(activity,ensure_ascii=False),"Concluir as atividades musicais e responder ao desafio."))
+                conn.execute("UPDATE music_studies SET plan_lesson_id=? WHERE id=?",(int(cur2.lastrowid),study_id))
+        conn.commit()
+        return study_id
+    finally: conn.close()
+
+
+def format_music_activity(song_title: str, artist: str, activity: dict[str, Any]) -> str:
+    def bullets(items, fn): return "\n".join("• " + fn(x) for x in items) or "• Vamos praticar com o trecho enviado."
+    vocab=bullets(activity.get("vocabulary",[]),lambda x:f"*{x.get('word','')}* — {x.get('meaning_pt','')}\n  Ex.: {x.get('example','')}")
+    blanks=bullets(activity.get("fill_blanks",[]),lambda x:f"{x.get('prompt','')} (resposta: {x.get('answer','')})")
+    goals=bullets(activity.get("learning_goals",[]),lambda x:str(x))
+    return (f"🎵 *MUSIC LEARNING — {song_title}*"+(f" · {artist}" if artist else "")+f"\nNível: *{activity.get('level','')}*\n\n"
+      f"🎯 *O que você vai aprender*\n{goals}\n\n🧠 *Interpretação*\n{activity.get('interpretation','')}\n\n"
+      f"📚 *Vocabulário*\n{vocab}\n\n✍️ *Grammar*\n{activity.get('grammar','')}\n\n"
+      f"🧩 *Complete as lacunas*\n{blanks}\n\n🎧 *Listening*\n{activity.get('listening','')}\n\n"
+      f"🗣️ *Pronunciation*\n{activity.get('pronunciation','')}\n\n💬 *Speaking*\n{activity.get('speaking','')}\n\n"
+      f"🚀 *Desafio*\n{activity.get('challenge','')}\n\nResponda às atividades por aqui. Não precisa acertar tudo de primeira. 💚")[:9500]
+
+
+@router.post("/charlie/api/student/{phone}/music")
+async def charlie_create_music_study(phone: str, payload: dict[str, Any], x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    jid=resolve_student_jid(phone)
+    title=str(payload.get("song_title") or "").strip()[:180]
+    artist=str(payload.get("artist") or "").strip()[:140]
+    excerpt=str(payload.get("excerpt") or "").strip()
+    if not title or len(excerpt)<20:
+        raise HTTPException(status_code=400,detail="Informe o nome da música e um trecho com pelo menos 20 caracteres.")
+    if len(excerpt)>MUSIC_MAX_EXCERPT_CHARS:
+        raise HTTPException(status_code=400,detail=f"O trecho deve ter no máximo {MUSIC_MAX_EXCERPT_CHARS} caracteres.")
+    if not get_profile(jid): raise HTTPException(status_code=404,detail="Aluno não encontrado.")
+    activity=await build_music_activity(jid,title,artist,excerpt)
+    study_id=save_music_study(jid,title,artist,excerpt,activity.get("level","A1"),activity)
+    message=format_music_activity(title,artist,activity)
+    try: await send_via_baileys(jid,message)
+    except Exception as exc: raise HTTPException(status_code=502,detail=f"Atividade salva, mas não foi possível enviar pelo WhatsApp: {str(exc)[:220]}")
+    register_event("music_study_created",f"Atividade musical enviada para {jid}")
+    return {"ok":True,"study_id":study_id,"level":activity.get("level"),"activity":activity}
+
+
+@router.post("/charlie/api/student/{phone}/assessment/restart")
+async def charlie_restart_student_assessment(phone: str, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    jid=resolve_student_jid(phone)
+    if not get_profile(jid): raise HTTPException(status_code=404,detail="Aluno não encontrado.")
+    conn=_learning_connect()
+    try:
+        conn.execute("UPDATE learning_assessments SET status='cancelled' WHERE jid=? AND status='in_progress'",(jid,))
+        # O plano atual fica preservado no histórico; o novo resultado poderá gerar outro plano.
+        conn.execute("UPDATE learning_plans SET status='superseded',updated_at=CURRENT_TIMESTAMP WHERE jid=? AND status='active'",(jid,))
+        conn.commit()
+    finally: conn.close()
+    message=start_diagnostic(jid,(get_profile(jid) or {}).get("student_name",""))
+    try: await send_via_baileys(jid,"🔄 *Vamos refazer seu nivelamento!*\n\n"+message)
+    except Exception as exc: raise HTTPException(status_code=502,detail=f"Novo nivelamento criado, mas o WhatsApp não enviou: {str(exc)[:220]}")
+    return {"ok":True,"message":"Novo nivelamento iniciado."}
+
+
+@router.post("/charlie/api/student/{phone}/reset")
+async def charlie_reset_student(phone: str, payload: dict[str, Any] | None = None, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    jid=resolve_student_jid(phone)
+    profile=get_profile(jid)
+    if not profile: raise HTTPException(status_code=404,detail="Aluno não encontrado.")
+    mode=str((payload or {}).get("mode") or "zero")
+    conn=_learning_connect()
+    try:
+        conn.execute("UPDATE learning_assessments SET status='cancelled' WHERE jid=? AND status='in_progress'",(jid,))
+        conn.execute("UPDATE learning_plans SET status='superseded',updated_at=CURRENT_TIMESTAMP WHERE jid=? AND status='active'",(jid,))
+        conn.execute("DELETE FROM learning_path_progress WHERE jid=?",(jid,))
+        conn.execute("DELETE FROM learning_lessons WHERE jid=?",(jid,))
+        conn.execute("DELETE FROM learning_skill_progress WHERE jid=?",(jid,))
+        conn.execute("UPDATE music_studies SET status='archived' WHERE jid=? AND status!='completed'",(jid,))
+        if mode=="keep_level":
+            conn.execute("UPDATE learning_profiles SET profile_status='new',strengths_json='[]',focus_areas_json='[]',skill_levels_json='{}',updated_at=CURRENT_TIMESTAMP WHERE jid=?",(jid,))
+            level=str(profile.get("english_level") or "A1")
+        else:
+            conn.execute("UPDATE learning_profiles SET english_level='não_avaliado',level_confidence='low',profile_status='choosing_entry',strengths_json='[]',focus_areas_json='[]',skill_levels_json='{}',last_assessment_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE jid=?",(jid,))
+            level="Pré-A1"
+        conn.commit()
+    finally: conn.close()
+    welcome=("Sua jornada foi reiniciada. Envie *1* para começar do zero, *2* para descobrir seu nível ou *3* se já souber seu nível." if mode!="keep_level" else f"Sua jornada foi reiniciada mantendo seu nível {level}. Vamos montar uma nova sequência de aulas. 💚")
+    if mode=="keep_level":
+        ensure_learning_plan(jid, {"english_level":level}, source="admin_reset")
+    try: await send_via_baileys(jid,"🔄 *Charlie reiniciado!*\n\n"+welcome)
+    except Exception as exc: raise HTTPException(status_code=502,detail=f"Dados reiniciados, mas o WhatsApp não enviou: {str(exc)[:220]}")
+    return {"ok":True,"mode":mode,"message":"Jornada reiniciada."}
+
+
+@router.delete("/charlie/api/student/{phone}")
+async def charlie_delete_student(phone: str, x_charlie_panel_token: str | None = Header(default=None)) -> dict[str, Any]:
+    verify_panel_token(x_charlie_panel_token)
+    jid=resolve_student_jid(phone)
+    conn=_learning_connect()
+    try:
+        cur=conn.execute("DELETE FROM learning_profiles WHERE jid=?",(jid,))
+        conn.commit()
+        deleted=cur.rowcount
+    finally: conn.close()
+    if not deleted: raise HTTPException(status_code=404,detail="Aluno não encontrado.")
+    # Conversas locais do Charlie também são removidas; mensagens externas do WhatsApp não são apagadas.
+    conn=get_charlie_db()
+    try:
+        conn.execute("DELETE FROM charlie_messages WHERE jid=?",(jid,))
+        conn.commit()
+    finally: conn.close()
+    register_event("student_deleted",f"Cadastro e dados pedagógicos excluídos: {jid}")
+    return {"ok":True,"message":"Cadastro e dados pedagógicos locais excluídos. Conversas no aplicativo WhatsApp não são apagadas."}
+
+
 @router.post("/charlie/webhook/mensagem")
 async def charlie_webhook_message(
     payload: dict[str, Any],
@@ -1814,6 +2009,7 @@ async def charlie_webhook_message(
         or pending_entry_choice
         or beginner_mode
         or active_lesson
+        or text.strip().lower().startswith("!music")
         or text.strip().lower() in {"pausar trilha", "pausar meu plano", "pause my path", "retomar trilha", "continuar trilha", "retomar meu plano", "meu progresso", "progresso", "minha trilha", "meu plano"}
         or (is_audio and not is_group)
     )
@@ -1845,6 +2041,18 @@ async def charlie_webhook_message(
                      if cancelled else "Não há um nivelamento ativo no momento.")
         elif is_start_diagnostic_request(text):
             reply = start_diagnostic(student_jid, push_name)
+        elif text.strip().lower().startswith("!music"):
+            # Formato: !music Nome da música | Artista | trecho fornecido pelo aluno
+            parts=[part.strip() for part in text.split("|",2)]
+            if len(parts)<3 or len(parts[2])<20:
+                reply=("🎵 *Vamos estudar inglês com música!*\nEnvie assim:\n*!music Nome da música | Artista | cole aqui um pequeno trecho da letra*\n\nUse apenas um trecho curto que você tenha fornecido. Não envie a letra completa.")
+            else:
+                song_title=parts[0][len("!music"):].strip() or "Música escolhida pelo aluno"
+                artist=parts[1][:140]
+                excerpt=parts[2][:MUSIC_MAX_EXCERPT_CHARS]
+                activity=await build_music_activity(student_jid,song_title,artist,excerpt)
+                save_music_study(student_jid,song_title,artist,excerpt,activity.get("level","A1"),activity)
+                reply=format_music_activity(song_title,artist,activity)
         elif help_request:
             # Dúvidas espontâneas são respondidas sem consumir o exercício pendente.
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
