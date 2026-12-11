@@ -43,7 +43,7 @@ CHARLIE_PANEL_TOKEN = os.getenv("CHARLIE_PANEL_TOKEN", "").strip()
 CHARLIE_GROUP_TRIGGER = os.getenv("CHARLIE_GROUP_TRIGGER", "!hellocharlie").strip().lower()
 CHARLIE_HELLO_TRIGGER = "!hellocharlie"
 CHARLIE_AUDIO_MAX_BYTES = int(os.getenv("CHARLIE_AUDIO_MAX_BYTES", str(24 * 1024 * 1024)))
-CHARLIE_TTS_ON_AUDIO = os.getenv("CHARLIE_TTS_ON_AUDIO", "1").strip() == "1"
+CHARLIE_TTS_ON_AUDIO = os.getenv("CHARLIE_TTS_ON_AUDIO", "0").strip() == "1"
 CHARLIE_TTS_VOICE = os.getenv("CHARLIE_TTS_VOICE", "en-US-JennyNeural").strip()
 CHARLIE_TTS_RATE = os.getenv("CHARLIE_TTS_RATE", "+0%").strip()
 CHARLIE_GROQ_AUDIO_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -1971,6 +1971,64 @@ def _fallback_lesson_evaluation(
     }
 
 
+async def _charlie_conversation_prompt(jid: str, lesson_title: str, answers: list[dict[str, str]], turn: int) -> str:
+    """Gera uma pergunta curta de conversação, contextualizada com as respostas anteriores."""
+    fallback = {
+        1: "What is your favorite animal, and why do you like it?",
+        2: "Where do you usually see this animal, and what does it do?",
+        3: "Would you like to have this animal as a pet? Why or why not?",
+    }
+    if not CHARLIE_GROQ_API_KEY:
+        return fallback.get(turn, fallback[3])
+    try:
+        context = [{"student_answer": x.get("transcript", ""), "previous_question": x.get("question", "")} for x in answers[-2:]]
+        async with httpx.AsyncClient(timeout=18) as client:
+            response = await client.post(
+                CHARLIE_GROQ_API_URL,
+                headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
+                json={"model": CHARLIE_GROQ_MODEL,
+                      "messages": [
+                          {"role": "system", "content": "You are Charlie, a friendly English conversation teacher. Write exactly ONE short, natural follow-up question in English, appropriate for A1-A2 learners. It must relate to the student's previous answer. No numbering, translation, explanation, or quotation marks."},
+                          {"role": "user", "content": json.dumps({"lesson": lesson_title, "turn": turn, "previous_answers": context}, ensure_ascii=False)},
+                      ], "temperature": 0.55, "max_tokens": 100},
+            )
+            if response.is_error:
+                raise RuntimeError(f"Groq HTTP {response.status_code}")
+            question = str(response.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip().strip('"“”')
+            if question and len(question) <= 350:
+                return question
+    except Exception as exc:
+        register_event("conversation_prompt_error", str(exc)[:250])
+    return fallback.get(turn, fallback[3])
+
+
+async def _evaluate_charlie_conversation(answers: list[dict[str, str]]) -> str:
+    """Avalia o conteúdo transcrito; não finge medir fonética/pronúncia acústica."""
+    if CHARLIE_GROQ_API_KEY:
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.post(
+                    CHARLIE_GROQ_API_URL,
+                    headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
+                    json={"model": CHARLIE_GROQ_MODEL,
+                          "messages": [
+                              {"role": "system", "content": "Avalie uma conversa curta de um estudante de inglês. Responda em português, com tom gentil e específico. Dê nota de 0 a 10 para compreensão, vocabulário, gramática e construção das respostas. Cite até 3 correções com forma correta e explicação curta. Comente que a transcrição permite avaliar conteúdo, mas não comprova pronúncia/fonética. Não invente evidências acústicas. Termine com uma dica prática."},
+                              {"role": "user", "content": json.dumps(answers, ensure_ascii=False)},
+                          ], "temperature": 0.2, "max_tokens": 500},
+                )
+                if not response.is_error:
+                    result = str(response.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+                    if result:
+                        return result[:3500]
+        except Exception as exc:
+            register_event("conversation_evaluation_error", str(exc)[:250])
+    total_words = sum(len(re.findall(r"[A-Za-z']+", x.get("transcript", ""))) for x in answers)
+    return ("Concluímos as três respostas da conversação! 💚\n\n"
+            f"Você produziu aproximadamente {total_words} palavras no total. "
+            "A transcrição permite conferir suas ideias e estruturas, mas esta avaliação local não mede pronúncia nem fluidez acústica. "
+            "Na próxima conversa, tente ampliar suas respostas com *because*, *and* e *but*.")
+
+
 async def generate_lesson_reply(
     jid: str, user_text: str, lesson: dict[str, Any], push_name: str = "", is_audio: bool = False
 ) -> tuple[str, bool, str, dict[str, Any]]:
@@ -1980,6 +2038,37 @@ async def generate_lesson_reply(
         required = json.loads(lesson.get("required_steps_json") or "[]")
     except (TypeError, json.JSONDecodeError):
         state, required = {}, []
+
+    # Conversação final: três perguntas do Charlie e três respostas orais do aluno.
+    conversation = state.get("conversation") if isinstance(state.get("conversation"), dict) else {}
+    if conversation.get("status") == "active":
+        if not is_audio:
+            question = str(conversation.get("current_question") or "Please answer the question in English.")
+            return (f"🎙️ *Conversação final — resposta {len(conversation.get('answers') or []) + 1}/3*\n"
+                    f"{question}\n\nEnvie um áudio em inglês para continuar. Se precisar, pode gravar novamente."
+                    , False, state.get("performance", "adequado"), state)
+        transcript = (user_text or "").strip()
+        word_count = len(re.findall(r"[A-Za-z']+", transcript))
+        if word_count < 3:
+            question = str(conversation.get("current_question") or "Please answer in English.")
+            return (f"Não consegui identificar uma resposta em inglês suficientemente completa. Vamos tentar novamente.\n\n🎙️ {question}", False, state.get("performance", "adequado"), state)
+        answers = conversation.setdefault("answers", [])
+        answers.append({"question": str(conversation.get("current_question") or ""), "transcript": transcript[:1200]})
+        if len(answers) < 3:
+            next_turn = len(answers) + 1
+            question = await _charlie_conversation_prompt(jid, str(state.get("lesson_title") or lesson.get("topic") or "English"), answers, next_turn)
+            conversation["current_question"] = question
+            conversation["turn"] = next_turn
+            state["conversation"] = conversation
+            return (f"Boa! Vamos continuar a conversa. 😊\n\n🎙️ *Charlie — pergunta {next_turn}/3*\n{question}\n\nResponda em áudio, em inglês.", False, state.get("performance", "adequado"), state)
+        evaluation = await _evaluate_charlie_conversation(answers)
+        conversation["status"] = "completed"
+        conversation["current_question"] = ""
+        state["conversation"] = conversation
+        state["conversation_evaluation"] = evaluation
+        return ("🎉 *Conversação concluída!*\n\n" + evaluation +
+                "\n\n🎓 *Aula concluída!* Você completou as cinco etapas e a conversação oral final.",
+                True, state.get("performance", "adequado"), state)
 
     # Recupera as instruções de aulas já iniciadas antes desta atualização.
     steps = state.get("steps") if isinstance(state.get("steps"), list) else None
@@ -2007,7 +2096,9 @@ async def generate_lesson_reply(
     completed_ids = set(state.get("completed_step_ids") or [])
     pending = [x for x in required if x not in completed_ids]
     if not pending:
-        return "Esta aula já está concluída. Seu progresso está salvo! 💚", True, state.get("performance", "adequado"), state
+        question = await _charlie_conversation_prompt(jid, str(state.get("lesson_title") or lesson.get("topic") or "English"), [], 1)
+        state["conversation"] = {"status": "active", "turn": 1, "current_question": question, "answers": []}
+        return (f"🎉 As cinco etapas foram concluídas! Agora vamos praticar uma conversa em inglês.\n\n🎙️ *Charlie — pergunta 1/3*\n{question}\n\nResponda em áudio, em inglês.", False, state.get("performance", "adequado"), state)
 
     current_id = state.get("last_step_id") if state.get("last_step_id") in pending else pending[0]
     step_labels = {
@@ -2081,10 +2172,13 @@ Regras: completed_current_step=true somente quando a resposta cumprir o critéri
     state["attempts"] = attempts
     state["performance"] = performance if performance == "reforco" or state.get("performance") != "reforco" else state["performance"]
     next_pending = [x for x in required if x not in completed_ids]
-    done = not next_pending
-    if done:
+    done = False
+    if not next_pending:
         state["last_step_id"] = current_id
-        feedback += "\n\n🎉 *Aula concluída!* Você completou as cinco etapas: escuta, vocabulário, gramática, fala e leitura/escrita. Vou registrar seu progresso e suas conquistas."
+        question = await _charlie_conversation_prompt(jid, str(state.get("lesson_title") or lesson.get("topic") or "English"), [], 1)
+        state["conversation"] = {"status": "active", "turn": 1, "current_question": question, "answers": []}
+        feedback += ("\n\n🎉 *As cinco etapas foram concluídas!* Agora teremos uma conversa extra em inglês, com três perguntas e três respostas por áudio.\n\n"
+                     f"🎙️ *Charlie — pergunta 1/3*\n{question}\n\nResponda em áudio, em inglês.")
     elif step_done:
         next_id = next_pending[0]
         state["last_step_id"] = next_id
@@ -2695,6 +2789,27 @@ async def charlie_webhook_message(
             expected_language = None
             assessment_conn = _learning_connect()
             try:
+                active_lesson_row = assessment_conn.execute(
+                    "SELECT lesson_state_json FROM learning_lessons WHERE jid=? AND status='in_progress' ORDER BY id DESC LIMIT 1",
+                    (student_jid,),
+                ).fetchone()
+                if active_lesson_row:
+                    try:
+                        lesson_audio_state = json.loads(active_lesson_row["lesson_state_json"] or "{}")
+                    except Exception:
+                        lesson_audio_state = {}
+                    lesson_conversation = lesson_audio_state.get("conversation") or {}
+                    if lesson_conversation.get("status") == "active":
+                        expected_language = "en"
+                    else:
+                        lesson_required = json.loads(
+                            assessment_conn.execute("SELECT required_steps_json FROM learning_lessons WHERE jid=? AND status='in_progress' ORDER BY id DESC LIMIT 1", (student_jid,)).fetchone()[0] or "[]"
+                        )
+                        lesson_completed = set(lesson_audio_state.get("completed_step_ids") or [])
+                        lesson_pending = [x for x in lesson_required if x not in lesson_completed]
+                        lesson_current = lesson_audio_state.get("last_step_id") if lesson_audio_state.get("last_step_id") in lesson_pending else (lesson_pending[0] if lesson_pending else "")
+                        if lesson_current == "speaking":
+                            expected_language = "en"
                 active_audio_assessment = _active(assessment_conn, student_jid)
                 if active_audio_assessment:
                     assessment_type = str(active_audio_assessment["assessment_type"] or "")
@@ -2933,6 +3048,9 @@ async def charlie_webhook_message(
         else:
             reply = await generate_reply(jid=student_jid, user_text=text[:6000], push_name=push_name)
 
+        if is_audio:
+            # A transcrição fica visível no WhatsApp e também é a evidência textual usada na avaliação.
+            reply = f"📝 *Transcrição do seu áudio:*\n> {raw_text[:1800]}\n\n{reply}"
         outgoing_text = reply if not is_group else f"{push_name + ', ' if push_name else ''}{reply}"
         speech_audio = None
         if not is_group:
@@ -2944,8 +3062,11 @@ async def charlie_webhook_message(
                     speech_audio = await generate_charlie_speech(listening_text)
                 elif lesson_audio_script:
                     speech_audio = await generate_charlie_speech(lesson_audio_script)
-                elif is_audio and CHARLIE_TTS_ON_AUDIO:
-                    speech_audio = await generate_charlie_speech(reply)
+                elif "🎙️ *Charlie — pergunta" in reply:
+                    conversation_question = reply.split("🎙️ *Charlie — pergunta", 1)[1]
+                    conversation_question = conversation_question.split("\n", 2)[1].strip() if "\n" in conversation_question else conversation_question.strip()
+                    if conversation_question:
+                        speech_audio = await generate_charlie_speech(conversation_question)
             except Exception as tts_exc:
                 # A falha de voz nunca deve impedir o envio da correção em texto.
                 print(f"⚠️ [Charlie] TTS indisponível; enviando somente texto: {tts_exc}")
