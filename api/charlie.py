@@ -2029,6 +2029,55 @@ async def _evaluate_charlie_conversation(answers: list[dict[str, str]]) -> str:
             "Na próxima conversa, tente ampliar suas respostas com *because*, *and* e *but*.")
 
 
+async def _evaluate_beginner_unit_answer(jid: str, user_text: str, unit: dict[str, str], is_audio: bool = False) -> tuple[str, bool, str]:
+    """Avalia a atividade única da trilha sem prova, sem convertê-la nas cinco etapas do plano."""
+    prompt = f"""Você é Charlie, professor de inglês para iniciantes absolutos. Avalie somente a resposta mais recente.
+UNIDADE: {unit.get('title', '')} ({unit.get('stage', '')})
+OBJETIVO: {unit.get('goal', '')}
+CONTEÚDO E EXERCÍCIO QUE O ALUNO RECEBEU:
+{unit.get('lesson', '')}
+RESPOSTA DO ALUNO: {user_text[:2500]}
+A resposta veio de áudio: {bool(is_audio)}
+
+Regras:
+- Primeiro identifique o exercício explícito que aparece depois de EXERCÍCIO:.
+- Se a resposta atender ao exercício, aprove mesmo que seja curta, como uma apresentação com o nome preenchido.
+- Não exija palavras que não foram solicitadas no exercício.
+- Se estiver incorreta ou incompleta, explique em português e peça que tente novamente o MESMO exercício.
+- Não invente uma atividade de vocabulário ou palavras-alvo que não foram ensinadas.
+- Para esta trilha Pré-A1, aceite respostas simples corretas.
+Retorne somente JSON: {{"feedback_pt":"...","completed":true ou false,"performance":"reforco" ou "adequado" ou "dominio"}}"""
+    try:
+        if not CHARLIE_GROQ_API_KEY:
+            raise RuntimeError("CHARLIE_GROQ_API_KEY não configurada")
+        async with httpx.AsyncClient(timeout=25) as client:
+            response = await client.post(
+                CHARLIE_GROQ_API_URL,
+                headers={"Authorization": f"Bearer {CHARLIE_GROQ_API_KEY}", "Content-Type": "application/json"},
+                json={"model": CHARLIE_GROQ_MODEL,
+                      "messages": [{"role": "system", "content": "Avalie com rigor pedagógico, mas respeite exatamente a atividade apresentada."},
+                                   {"role": "user", "content": prompt}],
+                      "temperature": 0.1, "max_tokens": 450, "response_format": {"type": "json_object"}},
+            )
+            response.raise_for_status()
+            data = json.loads(response.json()["choices"][0]["message"]["content"])
+        completed = data.get("completed") is True
+        performance = str(data.get("performance") or "adequado").lower()
+        if performance not in {"reforco", "adequado", "dominio"}:
+            performance = "adequado"
+        feedback = str(data.get("feedback_pt") or "Não consegui avaliar sua resposta. Tente novamente.")[:1800]
+        return feedback, completed, performance
+    except Exception as exc:
+        register_event("beginner_unit_evaluation_error", f"{type(exc).__name__}: {str(exc)}"[:300])
+        # Fallback conservador para a primeira atividade, cuja resposta esperada é objetiva.
+        normalized = re.sub(r"\s+", " ", (user_text or "").strip()).casefold()
+        if "cumprimentos e apresentações" in str(unit.get("title", "")).casefold():
+            match = re.search(r"\bmy name is\s+([a-z][a-z .'-]{0,60})", normalized)
+            if match:
+                return ("Muito bem! Você usou *Hello* e *My name is* para se apresentar. Sua frase está adequada. 😊", True, "adequado")
+        return ("Ainda não consegui confirmar que a resposta atende ao exercício. Vamos tentar novamente? Leia a instrução da aula e envie somente a resposta pedida. Se precisar, escreva *DICA*.", False, "reforco")
+
+
 async def generate_lesson_reply(
     jid: str, user_text: str, lesson: dict[str, Any], push_name: str = "", is_audio: bool = False
 ) -> tuple[str, bool, str, dict[str, Any]]:
@@ -2038,6 +2087,18 @@ async def generate_lesson_reply(
         required = json.loads(lesson.get("required_steps_json") or "[]")
     except (TypeError, json.JSONDecodeError):
         state, required = {}, []
+
+    # A trilha "começar do zero" é uma sequência própria de unidades com um exercício
+    # por aula. Ela não possui as cinco etapas do plano individual; não deve cair no
+    # avaliador genérico que inventa uma etapa de Vocabulário sem apresentar atividade.
+    beginner_path = get_beginner_path_status(jid)
+    if (not required and not lesson.get("plan_lesson_id") and beginner_path
+            and beginner_path.get("path_status") == "active"):
+        unit = beginner_path.get("current") or {}
+        feedback, completed, performance = await _evaluate_beginner_unit_answer(
+            jid, user_text, unit, is_audio=is_audio
+        )
+        return feedback, completed, performance, state
 
     # Conversação final: três perguntas do Charlie e três respostas orais do aluno.
     conversation = state.get("conversation") if isinstance(state.get("conversation"), dict) else {}
