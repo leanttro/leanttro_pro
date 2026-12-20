@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 from html.parser import HTMLParser
 from urllib.parse import urlparse
-from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
@@ -690,6 +690,19 @@ async def processar_mensagem(payload: dict, conn):
         return
     usuario = dict(usuario)
 
+    # ── Módulo Salesforce (opt-in, isolado em salesforce.py) ─────────────────
+    # Só age com SALESFORCE_ENABLED=1, mensagem autenticada pelo Baileys e número autorizado
+    # que ativou com !salesforce. Em qualquer outro caso (ou falha), segue o chatbot normal.
+    try:
+        import salesforce as _salesforce
+        if await _salesforce.tratar_mensagem(
+                numero_puro=numero_puro, jid=jid, texto=texto,
+                autenticado=bool(payload.get("_sf_autenticado")),
+                groq_key=get_groq_key(usuario)):
+            return
+    except Exception as e:
+        print(f"⚠️ Módulo Salesforce indisponível, seguindo fluxo normal: {e}")
+
     cfg = db_one(conn, "SELECT * FROM ai_config WHERE usuario_id = %s", (usuario_id,))
     if not cfg:
         print(f"🔴 ai_config não encontrada para usuario_id={usuario_id}")
@@ -1288,6 +1301,13 @@ app = FastAPI(title="Prospector IA", version="1.0.0", lifespan=lifespan)
 from charlie import router as charlie_router
 app.include_router(charlie_router)
 
+# Salesforce CRM: módulo opcional e isolado (só age com SALESFORCE_ENABLED=1).
+try:
+    from salesforce import router as salesforce_router
+    app.include_router(salesforce_router)
+except Exception as _e:
+    print(f"⚠️ Módulo Salesforce não carregado: {_e}")
+
 
 # ── Origens permitidas (CORS) ──────────────────────────────────────────────
 # Adicione aqui qualquer novo domínio/subdomínio que precise acessar a API.
@@ -1648,7 +1668,13 @@ def analytics(user=Depends(get_current_user), conn=Depends(get_db)):
 #  WEBHOOK — recebe eventos do Baileys
 # ─────────────────────────────────────────
 @app.post("/webhook/mensagem")
-async def webhook_mensagem(payload: dict, conn=Depends(get_db)):
+async def webhook_mensagem(payload: dict, conn=Depends(get_db), x_salesforce_token: str = Header(default="")):
+    # Marca se a chamada veio do Baileys (chave compartilhada). Sempre sobrescrito: o corpo não é confiável.
+    try:
+        import salesforce as _salesforce
+        payload["_sf_autenticado"] = _salesforce.token_valido(x_salesforce_token)
+    except Exception:
+        payload["_sf_autenticado"] = False
     await processar_mensagem(payload, conn)
     return {"ok": True}
 
