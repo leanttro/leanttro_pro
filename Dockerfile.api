@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY api/app.py .
 COPY api/charlie.py .
 COPY api/charlie_learning.py .
+COPY api/salesforce.py .
 COPY api/templates/ ./templates/
 RUN mkdir -p /data && chown -R 1000:1000 /data
 EXPOSE 8000
