@@ -178,6 +178,11 @@ const TRANSCREVER_AUDIOS = process.env.TRANSCREVER_AUDIOS !== '0'
 const TRANSCRICAO_CABECALHO = process.env.TRANSCRICAO_CABECALHO || '🤖 *TRANSCRIÇÃO IA* — seu áudio, por escrito:'
 const AUDIO_URL = (process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem').replace('/webhook/mensagem', '/webhook/audio')
 const audiosJaTratados = new Set()
+
+// ── Módulo Salesforce (opt-in): desligado por padrão; sem SALESFORCE_AUDIO=1 nada muda ──
+const SALESFORCE_WEBHOOK_TOKEN = process.env.SALESFORCE_WEBHOOK_TOKEN || ''
+const SALESFORCE_AUDIO = process.env.SALESFORCE_AUDIO === '1' && WHATSAPP_ROLE === 'prospector'
+const SALESFORCE_AUDIO_URL = (process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem').replace('/webhook/mensagem', '/salesforce/audio')
 const idsProcessados = new Set()
 
 async function transcreverAudio(buffer, mime, usuarioId) {
@@ -734,6 +739,25 @@ async function _conectar() {
                                 return
                             }
 
+                            // Salesforce (opt-in): se o módulo assumir o áudio, não envia o eco da transcrição.
+                            // Falha ou resposta negativa = comportamento de sempre.
+                            if (SALESFORCE_AUDIO) {
+                                try {
+                                    const sf = await axios.post(SALESFORCE_AUDIO_URL, {
+                                        usuario_id: usuarioId,
+                                        remoteJid,
+                                        phoneJid: msg.key.remoteJidAlt || msg.key.senderPn || null,
+                                        texto
+                                    }, { timeout: 90000, headers: { 'X-Salesforce-Token': SALESFORCE_WEBHOOK_TOKEN } })
+                                    if (sf.data?.tratado) {
+                                        console.log(`🧾 Áudio tratado pelo módulo Salesforce (${remoteJid})`)
+                                        return
+                                    }
+                                } catch (e) {
+                                    console.error('⚠️ Módulo Salesforce indisponível para áudio, seguindo fluxo normal:', e.response?.status || e.message)
+                                }
+                            }
+
                             const resposta = `${TRANSCRICAO_CABECALHO}\n\n${texto}`
 
                             await sock.sendMessage(remoteJid, { text: resposta })
@@ -921,7 +945,7 @@ async function _conectar() {
                         pushName,
                         text,
                         fromMe
-                    })
+                    }, SALESFORCE_WEBHOOK_TOKEN ? { headers: { 'X-Salesforce-Token': SALESFORCE_WEBHOOK_TOKEN } } : undefined)
 
                     console.log(`📨 Webhook Prospector enviado (usuario_id=${usuarioId}) | ${phoneJid || remoteJid}`)
 
