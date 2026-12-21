@@ -291,11 +291,22 @@ async def _so_campos_livres(consulta):
         try:
             return await consulta()
         except SalesforceErro as e:
-            m = re.search(r"No such column '(\w+)' on entity '(\w+)'", e.mensagem)
-            if e.codigo != "INVALID_FIELD" or not m or m[2] not in _TIPOS or not _tem(m[2], m[1]):
+            campo = re.search(r"No such column '(\w+)' on entity '(\w+)'", e.mensagem)
+            relacao = re.search(r"No such relation '(\w+)' on entity '(\w+)'", e.mensagem)
+            objeto = re.search(r"sObject type '(\w+)' is not supported", e.mensagem)
+            antes = dict(_TIPOS)
+            if campo and campo[2] in _TIPOS:
+                _TIPOS[campo[2]] = ", ".join(c for c in _TIPOS[campo[2]].split(", ") if c != campo[1])
+            elif relacao and relacao[2] in _TIPOS:  # sem acesso à Conta vista a partir do Contato
+                _TIPOS[relacao[2]] = ", ".join(c for c in _TIPOS[relacao[2]].split(", ")
+                                               if not c.startswith(relacao[1] + "."))
+                if relacao[1] in _TIPOS:
+                    _TIPOS[relacao[1]] = ""
+            elif objeto and objeto[1] in _TIPOS:
+                _TIPOS[objeto[1]] = ""
+            if _TIPOS == antes:
                 raise
-            _TIPOS[m[2]] = ", ".join(c for c in _TIPOS[m[2]].split(", ") if c != m[1])
-            print(f"⚠️ [salesforce] sem acesso a {m[2]}.{m[1]}; consultando sem esse campo")
+            print(f"⚠️ [salesforce] sem acesso, consultando sem isso: {e.mensagem.splitlines()[0][:80]}")
 
 
 _ID_RE = re.compile(r"^[a-zA-Z0-9]{15,18}$")
@@ -331,9 +342,9 @@ def montar_sosl(termo: str, limite: int = 5) -> Optional[str]:
         if not palavras:
             return None
         escopo, busca = "ALL FIELDS", " AND ".join(f"{_sosl_escape(p)}*" for p in palavras)
-    return (f"FIND {{{busca}}} IN {escopo} RETURNING "
-            f"Lead({_TIPOS['Lead']} WHERE IsConverted=false LIMIT {limite}), "
-            f"Contact({_TIPOS['Contact']} LIMIT {limite}), Account({_TIPOS['Account']} LIMIT {limite})")
+    objetos = [f"{tipo}({campos}{' WHERE IsConverted=false' if tipo == 'Lead' else ''} LIMIT {limite})"
+               for tipo, campos in _TIPOS.items() if campos]
+    return f"FIND {{{busca}}} IN {escopo} RETURNING " + ", ".join(objetos)
 
 
 class SalesforceCliente:
@@ -430,7 +441,7 @@ class SalesforceCliente:
         digitos = re.sub(r"\D", "", termo)
 
         def filtro(tipo: str, *nomes: str) -> str:
-            partes = [f"{n} LIKE '%{t}%'" for n in nomes if n not in ("Email",) or _tem(tipo, n)]
+            partes = [f"{n} LIKE '%{t}%'" for n in nomes if _tem(tipo, n)]
             if len(digitos) >= 8 and _tem(tipo, "Phone"):
                 partes.append(f"Phone LIKE '%{digitos[-8:-4]}-{digitos[-4:]}%'")
             return " OR ".join(partes)
@@ -442,6 +453,7 @@ class SalesforceCliente:
                        f"{filtro('Contact', 'Name', 'Email', 'Account.Name')} LIMIT {limite}",
             "Account": f"SELECT {_TIPOS['Account']} FROM Account WHERE {filtro('Account', 'Name')} LIMIT {limite}",
         }
+        consultas = {tipo: q for tipo, q in consultas.items() if _TIPOS[tipo]}
         listas = await asyncio.gather(*(self._soql(q) for q in consultas.values()))
         achados = [_registro(tipo, r) for tipo, lista in zip(consultas, listas) for r in lista]
         return achados[:limite]
