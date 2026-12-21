@@ -900,6 +900,8 @@ _locks: dict = {}
 
 async def _enviar(jid: str, texto: str) -> None:
     base = _env("BAILEYS_URL", "http://baileys:3000").rstrip("/")
+    if jid.endswith("@g.us"):
+        texto = "\u200b" + texto  # marca invisível: o Baileys ignora as próprias respostas no grupo
     async with httpx.AsyncClient(timeout=45) as c:
         r = await c.post(f"{base}/disparar", json={"number": jid, "message": texto, "useFullJid": True})
         if r.status_code >= 400:
@@ -985,6 +987,7 @@ async def rota_grupo(corpo: dict, x_salesforce_token: str = Header(default="")):
     telefone = _telefone_do_jid(str(corpo.get("participantJid") or ""), corpo.get("phoneJid"))
     tratado = await tratar_mensagem(numero_puro=telefone, jid=grupo, texto=str(corpo.get("texto") or ""),
                                     autenticado=True, origem="texto")
+    print(f"[salesforce] grupo: número={telefone or '?'} tratado={tratado}")
     return {"tratado": tratado}
 
 
