@@ -183,7 +183,40 @@ const audiosJaTratados = new Set()
 const SALESFORCE_WEBHOOK_TOKEN = process.env.SALESFORCE_WEBHOOK_TOKEN || ''
 const SALESFORCE_AUDIO = process.env.SALESFORCE_AUDIO === '1' && WHATSAPP_ROLE === 'prospector'
 const SALESFORCE_AUDIO_URL = (process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem').replace('/webhook/mensagem', '/salesforce/audio')
+const SALESFORCE_GROUP_JID = (process.env.SALESFORCE_GROUP_JID || '').trim()
+const SALESFORCE_GRUPO_URL = (process.env.API_WEBHOOK_URL || 'http://api:8000/webhook/mensagem').replace('/webhook/mensagem', '/salesforce/grupo')
 const idsProcessados = new Set()
+
+// Grupo exclusivo do Salesforce (opt-in): só o grupo de SALESFORCE_GROUP_JID é encaminhado, e só ao módulo
+// (nunca ao chatbot). Quem decide se o participante pode operar é a allowlist SALESFORCE_AUTHORIZED na API.
+async function encaminharGrupoSalesforce(sock, msg, remoteJid) {
+    try {
+        const texto = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim()
+        if (!texto || msg.key.fromMe || !SALESFORCE_WEBHOOK_TOKEN) return
+        if (!SALESFORCE_GROUP_JID) {
+            if (/^!salesforce/i.test(texto)) console.log(`ℹ️ Salesforce: JID deste grupo = ${remoteJid} (coloque em SALESFORCE_GROUP_JID no Baileys)`)
+            return
+        }
+        if (remoteJid !== SALESFORCE_GROUP_JID) return
+
+        let participante = msg.key.participantPn || msg.key.participant || ''
+        if (participante.endsWith('@lid')) {
+            try {
+                const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(participante)
+                if (pn && pn.endsWith('@s.whatsapp.net')) participante = pn
+            } catch (e) {}
+        }
+        await axios.post(SALESFORCE_GRUPO_URL, {
+            groupJid: remoteJid,
+            participantJid: msg.key.participant || '',
+            phoneJid: participante.endsWith('@s.whatsapp.net') ? participante : null,
+            texto
+        }, { headers: { 'X-Salesforce-Token': SALESFORCE_WEBHOOK_TOKEN }, timeout: 60000 })
+        console.log(`📨 Salesforce (grupo) enviado | ${participante || 'participante desconhecido'}`)
+    } catch (e) {
+        console.error('Erro ao encaminhar mensagem do grupo Salesforce:', e.response?.status || e.message)
+    }
+}
 
 async function transcreverAudio(buffer, mime, usuarioId) {
     const form = new FormData()
@@ -609,7 +642,10 @@ async function _conectar() {
 
         // Prospector continua somente no privado.
         // Charlie agora recebe mensagens de grupos e conversas privadas.
-        if (WHATSAPP_ROLE === 'prospector' && isGroup) return
+        if (WHATSAPP_ROLE === 'prospector' && isGroup) {
+            await encaminharGrupoSalesforce(sock, msg, remoteJid)
+            return
+        }
 
         const pushName = msg.pushName || ''
         const fromMe = msg.key.fromMe || false
