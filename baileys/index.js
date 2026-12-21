@@ -191,15 +191,21 @@ const idsProcessados = new Set()
 // (nunca ao chatbot). Quem decide se o participante pode operar é a allowlist SALESFORCE_AUTHORIZED na API.
 async function encaminharGrupoSalesforce(sock, msg, remoteJid) {
     try {
-        const texto = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim()
-        if (!texto || msg.key.fromMe || !SALESFORCE_WEBHOOK_TOKEN) return
+        const bruto = msg.message?.conversation || msg.message?.extendedTextMessage?.text || ''
+        // Respostas do módulo começam com U+200B: são do bot e precisam ser ignoradas (evita loop).
+        if (bruto.startsWith('\u200b')) return
+        const texto = bruto.trim()
+        if (!texto || !SALESFORCE_WEBHOOK_TOKEN) return
         if (!SALESFORCE_GROUP_JID) {
             if (/^!salesforce/i.test(texto)) console.log(`ℹ️ Salesforce: JID deste grupo = ${remoteJid} (coloque em SALESFORCE_GROUP_JID no Baileys)`)
             return
         }
         if (remoteJid !== SALESFORCE_GROUP_JID) return
 
-        let participante = msg.key.participantPn || msg.key.participant || ''
+        // O que o dono do número conectado digita chega como fromMe: o participante é a própria sessão.
+        let participante = msg.key.fromMe
+            ? String(sock.user?.id || '').replace(/:\d+@/, '@')
+            : (msg.key.participantPn || msg.key.participant || '')
         if (participante.endsWith('@lid')) {
             try {
                 const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(participante)
@@ -208,7 +214,7 @@ async function encaminharGrupoSalesforce(sock, msg, remoteJid) {
         }
         await axios.post(SALESFORCE_GRUPO_URL, {
             groupJid: remoteJid,
-            participantJid: msg.key.participant || '',
+            participantJid: msg.key.fromMe ? participante : (msg.key.participant || ''),
             phoneJid: participante.endsWith('@s.whatsapp.net') ? participante : null,
             texto
         }, { headers: { 'X-Salesforce-Token': SALESFORCE_WEBHOOK_TOKEN }, timeout: 60000 })
