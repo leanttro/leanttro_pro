@@ -277,6 +277,27 @@ class SalesforceErro(Exception):
 _TIPOS = {"Lead": "Id, Name, Company, Phone, Email, Status",
           "Contact": "Id, Name, Account.Name, Phone, Email",
           "Account": "Id, Name, Phone"}
+_TIPOS_COMPLETOS = dict(_TIPOS)
+
+
+def _tem(tipo: str, campo: str) -> bool:
+    return campo in _TIPOS[tipo].split(", ")
+
+
+async def _so_campos_livres(consulta):
+    """Se o Salesforce recusar um campo sem permissão, tira o campo e repete a consulta."""
+    _TIPOS.update(_TIPOS_COMPLETOS)  # permissão liberada depois volta a valer sem deploy
+    while True:
+        try:
+            return await consulta()
+        except SalesforceErro as e:
+            m = re.search(r"No such column '(\w+)' on entity '(\w+)'", e.mensagem)
+            if e.codigo != "INVALID_FIELD" or not m or m[2] not in _TIPOS or not _tem(m[2], m[1]):
+                raise
+            _TIPOS[m[2]] = ", ".join(c for c in _TIPOS[m[2]].split(", ") if c != m[1])
+            print(f"⚠️ [salesforce] sem acesso a {m[2]}.{m[1]}; consultando sem esse campo")
+
+
 _ID_RE = re.compile(r"^[a-zA-Z0-9]{15,18}$")
 _SOSL_ESPECIAIS = set("?&|!{}[]()^~*:\\\"'+-")
 
@@ -407,26 +428,34 @@ class SalesforceCliente:
         if len(t) < 2:
             return []
         digitos = re.sub(r"\D", "", termo)
-        extra_tel = f" OR Phone LIKE '%{digitos[-8:-4]}-{digitos[-4:]}%'" if len(digitos) >= 8 else ""
+
+        def filtro(tipo: str, *nomes: str) -> str:
+            partes = [f"{n} LIKE '%{t}%'" for n in nomes if n not in ("Email",) or _tem(tipo, n)]
+            if len(digitos) >= 8 and _tem(tipo, "Phone"):
+                partes.append(f"Phone LIKE '%{digitos[-8:-4]}-{digitos[-4:]}%'")
+            return " OR ".join(partes)
+
         consultas = {
-            "Lead": f"SELECT {_TIPOS['Lead']} FROM Lead WHERE IsConverted=false AND (Name LIKE '%{t}%' "
-                    f"OR Company LIKE '%{t}%' OR Email LIKE '%{t}%'{extra_tel}) LIMIT {limite}",
-            "Contact": f"SELECT {_TIPOS['Contact']} FROM Contact WHERE Name LIKE '%{t}%' "
-                       f"OR Email LIKE '%{t}%' OR Account.Name LIKE '%{t}%'{extra_tel} LIMIT {limite}",
-            "Account": f"SELECT {_TIPOS['Account']} FROM Account WHERE Name LIKE '%{t}%'{extra_tel} LIMIT {limite}",
+            "Lead": f"SELECT {_TIPOS['Lead']} FROM Lead WHERE IsConverted=false AND "
+                    f"({filtro('Lead', 'Name', 'Company', 'Email')}) LIMIT {limite}",
+            "Contact": f"SELECT {_TIPOS['Contact']} FROM Contact WHERE "
+                       f"{filtro('Contact', 'Name', 'Email', 'Account.Name')} LIMIT {limite}",
+            "Account": f"SELECT {_TIPOS['Account']} FROM Account WHERE {filtro('Account', 'Name')} LIMIT {limite}",
         }
         listas = await asyncio.gather(*(self._soql(q) for q in consultas.values()))
         achados = [_registro(tipo, r) for tipo, lista in zip(consultas, listas) for r in lista]
         return achados[:limite]
 
     async def buscar(self, termo: str, limite: int = 5) -> list:
-        achados = await self._sosl(termo, limite)
-        return achados or await self._soql_like(termo, limite)
+        async def consulta():
+            return await self._sosl(termo, limite) or await self._soql_like(termo, limite)
+        return await _so_campos_livres(consulta)
 
     async def obter(self, tipo: str, registro_id: str) -> Optional[dict]:
         if tipo not in _TIPOS or not _ID_RE.match(registro_id or ""):
             raise SalesforceErro("ENTRADA", "registro inválido")
-        lista = await self._soql(f"SELECT {_TIPOS[tipo]} FROM {tipo} WHERE Id='{registro_id}'")
+        lista = await _so_campos_livres(
+            lambda: self._soql(f"SELECT {_TIPOS[tipo]} FROM {tipo} WHERE Id='{registro_id}'"))
         return _registro(tipo, lista[0]) if lista else None
 
     async def atualizar(self, tipo: str, registro_id: str, campos: dict) -> None:
