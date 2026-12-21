@@ -376,7 +376,8 @@ class SalesforceCliente:
         return SalesforceErro(str(r.status_code), (r.text or "")[:200])
 
     async def testar(self) -> None:
-        r = await self._req("GET", "/limits")
+        # /limits pode estar desabilitado na org (API_DISABLED_FOR_ORG); uma consulta simples basta.
+        r = await self._req("GET", "/query", params={"q": "SELECT Id FROM Lead LIMIT 1"})
         if r.status_code != 200:
             raise self._erro(r)
 
@@ -970,6 +971,20 @@ async def rota_audio(corpo: dict, x_salesforce_token: str = Header(default="")):
     telefone = _telefone_do_jid(remote_jid, corpo.get("phoneJid"))
     tratado = await tratar_mensagem(numero_puro=telefone, jid=remote_jid, texto=str(corpo.get("texto") or ""),
                                     autenticado=True, origem="audio")
+    return {"tratado": tratado}
+
+
+@router.post("/grupo")
+async def rota_grupo(corpo: dict, x_salesforce_token: str = Header(default="")):
+    """Mensagem de texto vinda do grupo exclusivo do Salesforce. A resposta volta para o grupo."""
+    _exigir_token(x_salesforce_token)
+    grupo = str(corpo.get("groupJid") or "")
+    esperado = _env("SALESFORCE_GROUP_JID").strip()
+    if not grupo.endswith("@g.us") or (esperado and grupo != esperado):
+        return {"tratado": False}
+    telefone = _telefone_do_jid(str(corpo.get("participantJid") or ""), corpo.get("phoneJid"))
+    tratado = await tratar_mensagem(numero_puro=telefone, jid=grupo, texto=str(corpo.get("texto") or ""),
+                                    autenticado=True, origem="texto")
     return {"tratado": tratado}
 
 
