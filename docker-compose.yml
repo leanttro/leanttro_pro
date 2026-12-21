@@ -16,6 +16,7 @@ services:
       # Salesforce (opt-in). Com SALESFORCE_AUDIO=0 o áudio funciona exatamente como antes.
       SALESFORCE_AUDIO: ${SALESFORCE_AUDIO:-0}
       SALESFORCE_WEBHOOK_TOKEN: ${SALESFORCE_WEBHOOK_TOKEN:-}
+      SALESFORCE_GROUP_JID: ${SALESFORCE_GROUP_JID:-120363416743592981@g.us}
     expose:
       - "3000"
     volumes:
